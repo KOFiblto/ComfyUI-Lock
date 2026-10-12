@@ -1,0 +1,36 @@
+# Python byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments & test caches
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local runtime state / emergency trigger files (never commit user secrets)
+data/
+*.enc
+*.key
+lock_vault.json
+lock_state.json
+UNLOCK_NOW
+UNLOCK_NOW.txt
+RESET_NOW
+RESET_NOW.txt
+.env
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

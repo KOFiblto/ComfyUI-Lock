@@ -1,0 +1,19 @@
+[project]
+name = "comfyui-lock"
+description = "ComfyUI VaultLock: High-security AES-256-GCM web screen & server API lock with DevTools protection, continuous background generation, restart persistence, and instant local filesystem recovery."
+version = "1.0.0"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=41.0.0",
+    "aiohttp>=3.8.0",
+]
+
+[project.urls]
+Repository = "https://github.com/ComfyUI-Lock/ComfyUI-Lock"
+
+[tool.comfy]
+PublisherId = "comfyui-lock"
+DisplayName = "ComfyUI VaultLock (Screen & API Lock)"
+Icon = ""
