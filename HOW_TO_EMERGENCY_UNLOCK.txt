@@ -1,0 +1,45 @@
+=======================================================================
+  COMFYUI VAULTLOCK — INSTANT FILESYSTEM EMERGENCY UNLOCK GUIDE
+=======================================================================
+
+If you locked ComfyUI and forgot your password, or want to unlock it
+directly from your computer's files (WITHOUT restarting ComfyUI):
+
+All runtime state and password vault files are stored in:
+  ComfyUI/user/default/ComfyUI-Lock/
+
+-----------------------------------------------------------------------
+OPTION A: Unlock Immediately While Keeping Your Password
+-----------------------------------------------------------------------
+1. Windows (One-Click):
+   Double-click `EMERGENCY_UNLOCK.bat` inside `custom_nodes/ComfyUI-Lock/`.
+
+2. Linux / macOS / Terminal:
+   Run `./emergency_unlock.sh` or:
+   `python unlock_cli.py --unlock`
+
+3. File Explorer / Finder (Zero-Script Method):
+   - Delete `lock_state.json` inside `ComfyUI/user/default/ComfyUI-Lock/`, OR
+   - Create an empty file named `UNLOCK_NOW` (or `UNLOCK_NOW.txt`) inside
+     `ComfyUI/user/default/ComfyUI-Lock/` or `custom_nodes/ComfyUI-Lock/`.
+
+-----------------------------------------------------------------------
+OPTION B: Full Password Reset & Instant Unlock
+-----------------------------------------------------------------------
+1. Windows (One-Click):
+   Double-click `EMERGENCY_RESET_PASSWORD.bat` inside `custom_nodes/ComfyUI-Lock/`.
+
+2. Linux / macOS / Terminal:
+   Run `./emergency_unlock.sh --reset-password` or:
+   `python unlock_cli.py --reset-password`
+
+3. File Explorer / Finder (Zero-Script Method):
+   - Delete `lock_vault.json` inside `ComfyUI/user/default/ComfyUI-Lock/`, OR
+   - Create an empty file named `RESET_NOW` (or `RESET_NOW.txt`) inside
+     `ComfyUI/user/default/ComfyUI-Lock/` or `custom_nodes/ComfyUI-Lock/`.
+
+-----------------------------------------------------------------------
+NOTE: You do NOT need to stop or restart ComfyUI!
+The running ComfyUI server checks for these file changes in real time
+and will automatically unlock your browser tab within 1-2 seconds.
+=======================================================================
