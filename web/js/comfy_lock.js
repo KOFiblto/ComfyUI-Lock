@@ -11,10 +11,12 @@
  * - Two-step ephemeral ticket handshake + custom CSRF header on all administrative requests
  */
 
-import { app } from "../../scripts/app.js";
+import { app as appImported } from "../../../scripts/app.js";
 
 (function () {
   "use strict";
+
+  const app = window?.comfyAPI?.app?.app || appImported;
 
   if (window.__COMFY_VAULTLOCK_INITIALIZED__) {
     return;
@@ -989,62 +991,105 @@ import { app } from "../../scripts/app.js";
 
   function injectTopbarButtons(allowFloatingFallback = false) {
     ensureStylesInjected();
-    if (document.getElementById("comfy-vaultlock-topbar-group")) return;
+    const existing = document.getElementById("comfy-vaultlock-topbar-group");
 
-    const v2Right =
+    // Check if the modern ComfyUI V2 Vue menu is available
+    const menuSettingsEl = app?.menu?.settingsGroup?.element;
+    const menuActionsEl = app?.menu?.actionsGroup?.element;
+    const v2Container =
       document.querySelector(".comfyui-menu-right") ||
       document.querySelector(".p-menubar-end") ||
+      document.querySelector(".action-bar") ||
       document.querySelector(".comfyui-menu");
     const classicMenu = document.querySelector(".comfy-menu");
 
-    if (!v2Right && !classicMenu && !allowFloatingFallback) {
+    // If already mounted in a proper menu container, just update state
+    if (existing && !existing.classList.contains("cvl-floating-pill")) {
+      updateTopbarButtonState();
       return;
     }
 
-    const group = document.createElement("div");
-    group.id = "comfy-vaultlock-topbar-group";
-    group.className = "cvl-topbar-group";
+    // Create group if needed
+    let group = existing;
+    if (!group) {
+      group = document.createElement("div");
+      group.id = "comfy-vaultlock-topbar-group";
+      group.className = "cvl-topbar-group";
 
-    lockActionBtnEl = document.createElement("button");
-    lockActionBtnEl.type = "button";
-    lockActionBtnEl.className = "cvl-btn";
-    lockActionBtnEl.textContent = "🔒 Lock";
-    lockActionBtnEl.addEventListener("click", () => {
-      if (serverStatus.has_password) {
-        triggerLockNow(0);
-      } else {
-        openControlCenterModal("password", "Set your VaultLock password to enable 1-click locking.");
-      }
-    });
+      lockActionBtnEl = document.createElement("button");
+      lockActionBtnEl.type = "button";
+      lockActionBtnEl.className = "cvl-btn";
+      lockActionBtnEl.textContent = "🔒 Lock";
+      lockActionBtnEl.addEventListener("click", () => {
+        if (serverStatus.has_password) {
+          triggerLockNow(0);
+        } else {
+          openControlCenterModal("password", "Set your VaultLock password to enable 1-click locking.");
+        }
+      });
 
-    const settingsBtn = document.createElement("button");
-    settingsBtn.type = "button";
-    settingsBtn.className = "cvl-btn cvl-btn-icon";
-    settingsBtn.textContent = "⚙️";
-    settingsBtn.title = "VaultLock Security & Persistence Settings";
-    settingsBtn.addEventListener("click", () => {
-      openControlCenterModal("quick");
-    });
+      const settingsBtn = document.createElement("button");
+      settingsBtn.type = "button";
+      settingsBtn.className = "cvl-btn cvl-btn-icon";
+      settingsBtn.textContent = "⚙️";
+      settingsBtn.title = "VaultLock Security & Persistence Settings";
+      settingsBtn.addEventListener("click", () => {
+        openControlCenterModal("quick");
+      });
 
-    group.appendChild(lockActionBtnEl);
-    group.appendChild(settingsBtn);
+      group.appendChild(lockActionBtnEl);
+      group.appendChild(settingsBtn);
+    }
     updateTopbarButtonState();
 
-    if (v2Right) {
-      v2Right.prepend(group);
+    // 1. Try mounting before ComfyUI V2 settings button group
+    if (menuSettingsEl && menuSettingsEl.parentNode) {
+      if (group.classList.contains("cvl-floating-pill")) {
+        group.classList.remove("cvl-floating-pill");
+        group.style.cssText = "";
+      }
+      menuSettingsEl.before(group);
       return;
     }
 
+    // 2. Try mounting after ComfyUI V2 action group
+    if (menuActionsEl && menuActionsEl.parentNode) {
+      if (group.classList.contains("cvl-floating-pill")) {
+        group.classList.remove("cvl-floating-pill");
+        group.style.cssText = "";
+      }
+      menuActionsEl.after(group);
+      return;
+    }
+
+    // 3. Try mounting into modern menu DOM container
+    if (v2Container) {
+      if (group.classList.contains("cvl-floating-pill")) {
+        group.classList.remove("cvl-floating-pill");
+        group.style.cssText = "";
+      }
+      v2Container.prepend(group);
+      return;
+    }
+
+    // 4. Try mounting into classic floating menu
     if (classicMenu) {
+      if (group.classList.contains("cvl-floating-pill")) {
+        group.classList.remove("cvl-floating-pill");
+        group.style.cssText = "";
+      }
       group.style.marginTop = "6px";
       classicMenu.appendChild(group);
       return;
     }
 
-    // Fallback floating pill in top-right if custom theme has neither menu
-    group.style.cssText =
-      "position:fixed;top:10px;right:12px;z-index:9999;background:rgba(18,22,32,0.88);padding:4px 6px;border-radius:10px;border:1px solid rgba(255,255,255,0.1);";
-    document.body.appendChild(group);
+    // 5. Fallback floating pill in top-right if neither menu exists yet
+    if (allowFloatingFallback && !document.getElementById("comfy-vaultlock-topbar-group")) {
+      group.classList.add("cvl-floating-pill");
+      group.style.cssText =
+        "position:fixed;top:10px;right:14px;z-index:9999;background:rgba(18,22,32,0.92);padding:4px 8px;border-radius:10px;border:1px solid rgba(255,255,255,0.15);box-shadow:0 8px 24px rgba(0,0,0,0.6);";
+      document.body.appendChild(group);
+    }
   }
 
   function registerComfySettings() {
@@ -1065,16 +1110,67 @@ import { app } from "../../scripts/app.js";
         },
       });
     } catch (_) {}
+
+    try {
+      app.ui.settings.addSetting({
+        id: "VaultLock.LockMode",
+        name: "🛡️ VaultLock: Default Lock Mode",
+        type: "combo",
+        defaultValue: "vault",
+        options: [
+          { value: "vault", text: "Vault Lock (Hard Lock — Default, devtools-proof)" },
+          { value: "curtain", text: "Curtain Lock (Soft Lock — Shadow DOM curtain)" },
+        ],
+        onChange: (newVal) => {
+          if (newVal) {
+            updateSettingField("lock_type", newVal);
+          }
+        },
+      });
+    } catch (_) {}
   }
 
   app.registerExtension({
     name: "ComfyUI.VaultLock",
+    commands: [
+      {
+        id: "Comfy.VaultLock.LockNow",
+        label: "🔒 Lock ComfyUI Screen (VaultLock)",
+        icon: "pi pi-lock",
+        function: () => {
+          if (serverStatus.has_password) {
+            triggerLockNow(0);
+          } else {
+            openControlCenterModal("password", "Set your VaultLock password to enable 1-click locking.");
+          }
+        },
+      },
+      {
+        id: "Comfy.VaultLock.OpenControlCenter",
+        label: "🛡️ Open VaultLock Control Center",
+        icon: "pi pi-shield",
+        function: () => {
+          openControlCenterModal("quick");
+        },
+      },
+    ],
+    init() {
+      registerComfySettings();
+    },
     async setup() {
       await fetchStatus();
-      injectTopbarButtons(false);
       registerComfySettings();
-      setTimeout(() => injectTopbarButtons(false), 1200);
-      setTimeout(() => injectTopbarButtons(true), 3500);
+      injectTopbarButtons(false);
+
+      // Periodically check for menu mounting during initial page load
+      let attempts = 0;
+      const pollInterval = setInterval(() => {
+        attempts++;
+        injectTopbarButtons(attempts >= 3);
+        if (attempts >= 15) {
+          clearInterval(pollInterval);
+        }
+      }, 500);
     },
   });
 })();
