@@ -115,6 +115,11 @@ import { app } from "../../scripts/app.js";
           if (serverStatus.settings.lock_type === "curtain" && curtainHostEl) {
             // Already showing curtain
           } else {
+            try {
+              localStorage.clear();
+              sessionStorage.clear();
+              console.clear();
+            } catch (_) {}
             window.location.replace("/comfy-lock");
           }
         }
@@ -408,12 +413,13 @@ import { app } from "../../scripts/app.js";
       (serverStatus.settings && parseInt(serverStatus.settings.auto_lock_minutes, 10)) || 0;
     if (autoMins > 0 && serverStatus.has_password && !serverStatus.is_locked) {
       const idleMs = Date.now() - lastActivityTimestamp;
-      if (idleMs >= autoMins * 60 * 1000) {
+      const thresholdMs = Math.max(5000, autoMins * 60 * 1000 - 3000);
+      if (idleMs >= thresholdMs) {
         lastActivityTimestamp = Date.now();
         triggerLockNow(0);
       }
     }
-  }, 5000);
+  }, 3000);
 
   // Periodic background status sync (also detects server-side auto-lock or CLI lock)
   setInterval(() => {

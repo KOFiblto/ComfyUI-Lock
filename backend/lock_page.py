@@ -473,6 +473,9 @@ def render_lock_page_html(csrf_token: str) -> str:
       if (bc) {{
         bc.onmessage = (ev) => {{
           if (ev && ev.data && ev.data.type === "UNLOCKED") {{
+            if (ev.data.restored_storage) {{
+              restoreBrowserStorage(ev.data.restored_storage);
+            }}
             window.location.replace("/");
           }}
         }};
@@ -570,7 +573,7 @@ def render_lock_page_html(csrf_token: str) -> str:
             if (data.restored_storage) {{
               restoreBrowserStorage(data.restored_storage);
             }}
-            if (bc) bc.postMessage({{ type: "UNLOCKED" }});
+            if (bc) bc.postMessage({{ type: "UNLOCKED", restored_storage: data.restored_storage || null }});
             window.location.replace("/");
             return;
           }}
@@ -624,7 +627,13 @@ def render_lock_page_html(csrf_token: str) -> str:
               restoreBrowserStorage(payload.restored_storage);
             }}
             showStatus("Vault unlocked! Restoring ComfyUI workspace...", "success");
-            if (bc) bc.postMessage({{ type: "UNLOCKED", epoch: payload.lock_epoch }});
+            if (bc) {{
+              bc.postMessage({{
+                type: "UNLOCKED",
+                epoch: payload.lock_epoch,
+                restored_storage: payload.restored_storage || null
+              }});
+            }}
             setTimeout(() => {{
               window.location.replace("/");
             }}, 120);

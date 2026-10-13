@@ -114,6 +114,21 @@ def _set_session_cookie(response: web.StreamResponse, token: str, max_age: int) 
     )
 
 
+async def _read_bounded_json(request: web.Request, max_bytes: int = 16384) -> Dict[str, Any]:
+    """Read and parse a JSON object with a strict byte limit to prevent payload DoS."""
+    if request.content_length is not None and request.content_length > max_bytes:
+        raise ValueError("Payload exceeds maximum allowed size.")
+    raw = await request.content.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError("Payload exceeds maximum allowed size.")
+    if not raw:
+        return {}
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON object required.")
+    return parsed
+
+
 def register_vaultlock_routes(
     routes: web.RouteTableDef,
     state: VaultLockState,
@@ -172,11 +187,11 @@ def register_vaultlock_routes(
             return web.json_response({"error": "CSRF verification failed."}, status=403)
 
         try:
-            body = await request.json()
+            body = await _read_bounded_json(request, max_bytes=4096)
         except Exception:
-            return web.json_response({"error": "Invalid JSON body."}, status=400)
+            return web.json_response({"error": "Invalid or oversized JSON body."}, status=400)
 
-        action = body.get("action", "") if isinstance(body, dict) else ""
+        action = body.get("action", "")
         if action not in ("set_password", "change_password", "update_settings"):
             return web.json_response({"error": "Invalid ticket action."}, status=400)
 
@@ -201,11 +216,9 @@ def register_vaultlock_routes(
             return web.json_response({"error": "CSRF verification failed."}, status=403)
 
         try:
-            body = await request.json()
+            body = await _read_bounded_json(request, max_bytes=16384)
         except Exception:
-            return web.json_response({"error": "Invalid JSON body."}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"error": "JSON object required."}, status=400)
+            return web.json_response({"error": "Invalid or oversized JSON body."}, status=400)
 
         ticket = str(body.get("ticket", ""))
         if not state.ticket_manager.consume_ticket(ticket, "set_password"):
@@ -249,11 +262,9 @@ def register_vaultlock_routes(
             return web.json_response({"error": "Cannot change password while locked."}, status=401)
 
         try:
-            body = await request.json()
+            body = await _read_bounded_json(request, max_bytes=16384)
         except Exception:
-            return web.json_response({"error": "Invalid JSON body."}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"error": "JSON object required."}, status=400)
+            return web.json_response({"error": "Invalid or oversized JSON body."}, status=400)
 
         ticket = str(body.get("ticket", ""))
         if not state.ticket_manager.consume_ticket(ticket, "change_password"):
@@ -304,11 +315,9 @@ def register_vaultlock_routes(
             return web.json_response({"error": "Cannot modify settings while locked."}, status=401)
 
         try:
-            body = await request.json()
+            body = await _read_bounded_json(request, max_bytes=16384)
         except Exception:
-            return web.json_response({"error": "Invalid JSON body."}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"error": "JSON object required."}, status=400)
+            return web.json_response({"error": "Invalid or oversized JSON body."}, status=400)
 
         ticket = str(body.get("ticket", ""))
         if not state.ticket_manager.consume_ticket(ticket, "update_settings"):
@@ -350,10 +359,8 @@ def register_vaultlock_routes(
             return web.json_response({"error": "CSRF verification failed."}, status=403)
 
         try:
-            body = await request.json()
+            body = await _read_bounded_json(request, max_bytes=10 * 1024 * 1024)
         except Exception:
-            body = {}
-        if not isinstance(body, dict):
             body = {}
 
         browser_storage = body.get("browser_storage")
@@ -382,11 +389,9 @@ def register_vaultlock_routes(
             return web.json_response({"error": "CSRF verification failed."}, status=403)
 
         try:
-            body = await request.json()
+            body = await _read_bounded_json(request, max_bytes=8192)
         except Exception:
-            return web.json_response({"error": "Invalid JSON body."}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"error": "JSON object required."}, status=400)
+            return web.json_response({"error": "Invalid or oversized JSON body."}, status=400)
 
         password = body.get("password", "")
         if not isinstance(password, str) or not password:

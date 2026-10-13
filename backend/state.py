@@ -507,10 +507,11 @@ class VaultLockState:
             self.check_filesystem_overrides()
             if self.has_password():
                 raise PermissionError("A password is already configured. Use change_password instead.")
-            vault_record, secrets_bundle = create_password_vault(
+            vault_record, secrets_bundle = await asyncio.to_thread(
+                create_password_vault,
                 new_password,
-                existing_storage_key=self._storage_seal_key,
-                kdf_params=self.kdf_params,
+                self._storage_seal_key,
+                self.kdf_params,
             )
             self.session_manager.set_key(secrets_bundle["cookie_key"])
             self._storage_seal_key = secrets_bundle["storage_key"]
@@ -529,7 +530,9 @@ class VaultLockState:
             if not vault_record:
                 raise PermissionError("No password is set.")
             try:
-                secrets_bundle = verify_and_unlock_vault(current_password, vault_record)
+                secrets_bundle = await asyncio.to_thread(
+                    verify_and_unlock_vault, current_password, vault_record
+                )
             except CryptoError as exc:
                 self._record_failed_attempt()
                 raise PermissionError("Current password is incorrect.") from exc
@@ -537,10 +540,11 @@ class VaultLockState:
             # Valid current password -> reset rate limit and create new vault
             self.failed_attempts = 0
             self.lockout_until = 0.0
-            new_vault, new_secrets = create_password_vault(
+            new_vault, new_secrets = await asyncio.to_thread(
+                create_password_vault,
                 new_password,
-                existing_storage_key=secrets_bundle["storage_key"],
-                kdf_params=self.kdf_params,
+                secrets_bundle["storage_key"],
+                self.kdf_params,
             )
             self.session_manager.set_key(new_secrets["cookie_key"])
             self._storage_seal_key = new_secrets["storage_key"]
@@ -633,7 +637,9 @@ class VaultLockState:
                 return token, self.load_and_clear_encrypted_browser_storage()
 
             try:
-                secrets_bundle = verify_and_unlock_vault(password, vault_record)
+                secrets_bundle = await asyncio.to_thread(
+                    verify_and_unlock_vault, password, vault_record
+                )
             except (CryptoError, ValueError) as exc:
                 elapsed = time.monotonic() - t_start
                 if elapsed < 0.20:

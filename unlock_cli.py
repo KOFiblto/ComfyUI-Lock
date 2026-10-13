@@ -14,8 +14,6 @@ Usage examples:
 """
 
 import argparse
-import asyncio
-import json
 import os
 import sys
 from typing import Optional
@@ -25,7 +23,7 @@ SCRIPT_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from backend.crypto import create_password_vault, _b64e  # noqa: E402
+from backend.crypto import create_password_vault  # noqa: E402
 from backend.state import (  # noqa: E402
     VALID_RESTART_MODES,
     VaultLockState,
@@ -183,7 +181,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        asyncio.run(state.lock_now())
+        state.is_locked = True
+        state.lock_epoch += 1
+        state._save_state_to_disk()
         print("[VaultLock CLI] SUCCESS: ComfyUI is now LOCKED.")
 
     if args.status:
