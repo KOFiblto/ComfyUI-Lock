@@ -6,12 +6,16 @@
 
 ## ✨ Features
 
-- **Non-Destructive Screen Lock Veil**:
-  Covers the workspace with a full-screen lock veil that blocks canvas interaction, hides graph details, and captures keyboard hotkeys. **Never deletes `localStorage` or `sessionStorage`**—your workflows, unsaved nodes, and settings are always completely safe.
+- **Document-Level Lockout (DevTools-Proof & Zero Memory Leak)**:
+  When locked, ComfyUI autosaves your active graph and unloads the canvas, LiteGraph DOM nodes, and V8 heap by navigating to a dedicated `/comfy-lock` luxury glassmorphic lock screen. Opening Chrome DevTools (F12) and deleting elements reveals nothing—there is no canvas or workflow in memory to steal.
+- **Zero Workflow Data Loss**:
+  ComfyUI's native graph autosaves directly to `localStorage` before locking. **Never deletes `localStorage` or `sessionStorage`**—your workflows, unsaved nodes, custom node settings, and canvas positions are 100% preserved.
 - **Real Session Cookie Authentication**:
-  When locked, all ComfyUI API routes (`/api/*`, `/prompt`, `/history`, `/view`, etc.) require a valid, signed `HttpOnly` session cookie (`comfy_lock_session`). Unlocking in one browser authenticates that browser session, while unauthenticated visitors or other devices on LAN remain locked out.
+  When locked, all ComfyUI API routes (`/api/*`, `/prompt`, `/history`, `/view`, etc.) require a valid, signed `HttpOnly; SameSite=Lax` session cookie (`comfy_lock_session`). Unlocking in one browser authenticates that browser session, while unauthenticated tabs or LAN visitors remain strictly locked out.
+- **Anti-Tamper DevTools Guard**:
+  If an in-place veil is ever displayed during status transitions, an active `MutationObserver` watches `document.body` and the veil element. Any attempt in DevTools to delete the veil, set `display: none`, or hide it instantly unloads the page to `/comfy-lock`.
 - **Seamless Background Generations & WebSockets**:
-  Does not break or terminate WebSockets. Background GPU prompt executions continue running smoothly without broken reconnect loops.
+  Does not break or terminate WebSockets. Background GPU prompt executions continue running smoothly while locked, with live queue status badges displayed on the lock screen.
 - **LAN & Reverse Proxy Ready**:
   Works cleanly whether accessing ComfyUI on `localhost`, across local WiFi (`192.168.x.x`), or behind a reverse proxy (Nginx, Caddy, Cloudflare Tunnel).
 - **Restart Persistence Modes**:

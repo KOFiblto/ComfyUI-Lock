@@ -38,6 +38,18 @@ def _verify_csrf(request: web.Request, state: VaultLockState) -> bool:
     return verify_csrf_token(token, state.csrf_token)
 
 
+def _get_queue_remaining(prompt_server: Optional[Any]) -> int:
+    if prompt_server is None:
+        return 0
+    pq = getattr(prompt_server, "prompt_queue", None)
+    if pq is not None and hasattr(pq, "get_tasks_remaining"):
+        try:
+            return int(pq.get_tasks_remaining())
+        except Exception:
+            pass
+    return 0
+
+
 def register_vaultlock_routes(
     routes: web.RouteTableDef,
     state: VaultLockState,
@@ -49,6 +61,9 @@ def register_vaultlock_routes(
     async def handle_status(request: web.Request) -> web.Response:
         status = state.get_public_status()
         status["authenticated"] = state.is_request_authenticated(request)
+        q_rem = _get_queue_remaining(prompt_server)
+        status["queue_remaining"] = q_rem
+        status["is_generating"] = q_rem > 0
         return web.json_response(
             status,
             headers={"Cache-Control": "no-store, no-cache, must-revalidate"},

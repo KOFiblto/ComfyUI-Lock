@@ -1,13 +1,8 @@
 /**
  * ComfyUI-Lock — Frontend Extension
  *
- * Lightweight, non-destructive screen lock and settings extension for ComfyUI.
- * Features:
- * - Full-screen veil overlay (blocks canvas interaction & keyboard hotkeys without touching storage)
- * - Zero localStorage / sessionStorage tampering (workflows are always safe)
- * - Topbar Lock button & hotkey (Ctrl+Shift+L)
- * - Clean settings modal for password and restart persistence
- * - Multi-tab lock sync via BroadcastChannel
+ * True document-level lockout, anti-tamper DevTools protection,
+ * zero workflow data loss autosave, and premium glassmorphic styling.
  */
 
 import { app } from "../../../scripts/app.js";
@@ -24,16 +19,121 @@ import { app } from "../../../scripts/app.js";
   let statusState = {
     is_locked: false,
     has_password: false,
+    authenticated: false,
     csrf_token: "",
     settings: { restart_mode: "persist", auto_lock_minutes: 0 },
   };
 
+  let antiTamperObserver = null;
+  let isNavigatingToLock = false;
+
+  // ---------------------------------------------------------------------------
+  // Multi-Tab Synchronization via BroadcastChannel
+  // ---------------------------------------------------------------------------
   const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("comfy_lock_channel") : null;
   if (bc) {
     bc.onmessage = (ev) => {
-      if (ev?.data?.type === "LOCKED") showLockVeil();
-      if (ev?.data?.type === "UNLOCKED") hideLockVeil();
+      if (ev?.data?.type === "LOCKED") {
+        performDocumentLockout();
+      } else if (ev?.data?.type === "UNLOCKED") {
+        fetchStatus();
+      }
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Zero Data Loss: Safe Workflow Autosave
+  // ---------------------------------------------------------------------------
+  function saveCurrentWorkflow() {
+    try {
+      const activeApp = comfyApp || window.app || app;
+      const graph = activeApp?.graph;
+      if (graph) {
+        if (typeof graph.serialize === "function") {
+          const serialized = graph.serialize();
+          if (serialized) {
+            localStorage.setItem("workflow", JSON.stringify(serialized));
+          }
+        }
+        if (typeof graph.change === "function") {
+          graph.change();
+        }
+      }
+    } catch (e) {
+      console.warn("[ComfyUI-Lock] Pre-lock workflow autosave:", e);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Canvas / LiteGraph DOM Neutralization
+  // ---------------------------------------------------------------------------
+  function hideCanvasElements() {
+    try {
+      const activeApp = comfyApp || window.app || app;
+      activeApp?.graph?.stop?.();
+    } catch (_) {}
+
+    const canvas = document.getElementById("graph-canvas");
+    if (canvas) {
+      canvas.style.setProperty("display", "none", "important");
+    }
+    const litegraphs = document.querySelectorAll(".litegraph, #litegraph, canvas");
+    litegraphs.forEach((el) => {
+      el.style.setProperty("display", "none", "important");
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Document-Level Lockout (True DOM & Memory Neutralization)
+  // ---------------------------------------------------------------------------
+  function performDocumentLockout() {
+    if (isNavigatingToLock) return;
+    isNavigatingToLock = true;
+
+    // 1. Preserve unsaved graph in localStorage (NEVER clear it)
+    saveCurrentWorkflow();
+
+    // 2. Hide canvas immediately to prevent brief display
+    hideCanvasElements();
+
+    // 3. Navigate away to destroy canvas, DOM nodes, and V8 heap
+    window.location.replace("/comfy-lock");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Anti-Tamper DevTools Guard for Fallback Veil
+  // ---------------------------------------------------------------------------
+  function attachAntiTamperGuard(veilEl) {
+    if (antiTamperObserver) {
+      antiTamperObserver.disconnect();
+    }
+
+    antiTamperObserver = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        // If veil was removed from DOM
+        for (const removed of mutation.removedNodes) {
+          if (removed === veilEl || (removed.nodeType === 1 && removed.contains?.(veilEl))) {
+            performDocumentLockout();
+            return;
+          }
+        }
+        // If veil style/class was altered (e.g. display: none, opacity: 0 in DevTools)
+        if (mutation.type === "attributes" && mutation.target === veilEl) {
+          const style = window.getComputedStyle(veilEl);
+          if (
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            parseFloat(style.opacity || "1") < 0.1
+          ) {
+            performDocumentLockout();
+            return;
+          }
+        }
+      }
+    });
+
+    antiTamperObserver.observe(document.body, { childList: true, subtree: true });
+    antiTamperObserver.observe(veilEl, { attributes: true, attributeFilter: ["style", "class", "hidden"] });
   }
 
   // ---------------------------------------------------------------------------
@@ -63,7 +163,7 @@ import { app } from "../../../scripts/app.js";
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        transition: background 0.15s, border-color 0.15s;
+        transition: background 0.15s, border-color 0.15s, transform 0.1s;
         height: 28px;
         box-sizing: border-box;
       }
@@ -71,18 +171,21 @@ import { app } from "../../../scripts/app.js";
         background: rgba(255, 255, 255, 0.16);
         border-color: rgba(255, 255, 255, 0.3);
       }
+      .cvl-btn:active {
+        transform: translateY(1px);
+      }
       .cvl-btn-icon {
         padding: 4px 8px;
       }
 
-      /* Non-destructive Lock Veil */
+      /* Fallback in-place veil */
       #comfy-lock-veil {
         position: fixed;
         inset: 0;
         z-index: 999999;
-        background: rgba(13, 15, 23, 0.96);
-        backdrop-filter: blur(14px);
-        -webkit-backdrop-filter: blur(14px);
+        background: rgba(9, 11, 16, 0.96);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -90,25 +193,26 @@ import { app } from "../../../scripts/app.js";
       }
       .cvl-veil-card {
         width: 100%;
-        max-width: 380px;
-        background: #181b26;
+        max-width: 400px;
+        background: rgba(18, 22, 32, 0.9);
         border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 14px;
-        padding: 32px 28px;
+        border-radius: 16px;
+        padding: 36px 30px;
         text-align: center;
-        box-shadow: 0 24px 48px rgba(0, 0, 0, 0.6);
+        box-shadow: 0 24px 50px rgba(0, 0, 0, 0.7);
         color: #f3f4f6;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       }
       .cvl-veil-card h2 {
-        font-size: 20px;
-        margin: 12px 0 6px;
+        font-size: 21px;
+        margin: 14px 0 6px;
         font-weight: 600;
       }
       .cvl-veil-card p {
         font-size: 13px;
         color: #9ca3af;
-        margin-bottom: 20px;
+        margin-bottom: 22px;
+        line-height: 1.45;
       }
       .cvl-input {
         width: 100%;
@@ -121,31 +225,33 @@ import { app } from "../../../scripts/app.js";
         font-size: 14px;
         outline: none;
         margin-bottom: 14px;
+        transition: border-color 0.15s;
       }
       .cvl-input:focus {
         border-color: #6366f1;
       }
       .cvl-submit-btn {
         width: 100%;
-        padding: 10px 14px;
-        background: #4f46e5;
+        padding: 11px 14px;
+        background: linear-gradient(135deg, #6366f1, #4f46e5);
         border: none;
         border-radius: 8px;
         color: #fff;
         font-size: 14px;
         font-weight: 600;
         cursor: pointer;
-        transition: background 0.15s;
+        transition: opacity 0.15s, box-shadow 0.15s;
+        box-shadow: 0 4px 12px rgba(99, 102, 241, 0.35);
       }
       .cvl-submit-btn:hover:not(:disabled) {
-        background: #4338ca;
+        box-shadow: 0 6px 18px rgba(99, 102, 241, 0.5);
       }
       .cvl-submit-btn:disabled {
         opacity: 0.6;
         cursor: not-allowed;
       }
       .cvl-error-text {
-        font-size: 12px;
+        font-size: 12.5px;
         color: #ef4444;
         margin-top: 10px;
         min-height: 18px;
@@ -156,31 +262,32 @@ import { app } from "../../../scripts/app.js";
         position: fixed;
         inset: 0;
         z-index: 99999;
-        background: rgba(0, 0, 0, 0.65);
-        backdrop-filter: blur(4px);
+        background: rgba(0, 0, 0, 0.7);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
         display: flex;
         align-items: center;
         justify-content: center;
       }
       .cvl-modal-box {
         width: 100%;
-        max-width: 440px;
-        background: #181b26;
+        max-width: 450px;
+        background: rgba(18, 22, 32, 0.95);
         border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 12px;
-        padding: 24px 22px;
+        border-radius: 16px;
+        padding: 28px 24px;
         color: #f3f4f6;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        box-shadow: 0 20px 40px rgba(0,0,0,0.5);
+        box-shadow: 0 24px 48px rgba(0, 0, 0, 0.65);
       }
       .cvl-modal-header {
         display: flex;
         justify-content: space-between;
         align-items: center;
-        margin-bottom: 16px;
+        margin-bottom: 18px;
       }
       .cvl-modal-header h3 {
-        font-size: 17px;
+        font-size: 18px;
         font-weight: 600;
         margin: 0;
       }
@@ -188,8 +295,9 @@ import { app } from "../../../scripts/app.js";
         background: none;
         border: none;
         color: #9ca3af;
-        font-size: 20px;
+        font-size: 22px;
         cursor: pointer;
+        line-height: 1;
       }
       .cvl-modal-close:hover {
         color: #fff;
@@ -203,6 +311,7 @@ import { app } from "../../../scripts/app.js";
         font-size: 12px;
         color: #9ca3af;
         margin-bottom: 5px;
+        font-weight: 500;
       }
     `;
     document.head.appendChild(style);
@@ -218,8 +327,10 @@ import { app } from "../../../scripts/app.js";
       const data = await res.json();
       statusState = data;
       updateButtonLabel();
+
+      // If locked and not authenticated, immediately navigate to /comfy-lock!
       if (data.is_locked && !data.authenticated) {
-        showLockVeil();
+        performDocumentLockout();
       } else if (!data.is_locked) {
         hideLockVeil();
       }
@@ -231,6 +342,10 @@ import { app } from "../../../scripts/app.js";
       openSettingsModal("Please set a password first to enable locking.");
       return;
     }
+
+    // 1. Autosave unsaved graph
+    saveCurrentWorkflow();
+
     try {
       const res = await fetch("/comfy-lock/lock", {
         method: "POST",
@@ -239,25 +354,27 @@ import { app } from "../../../scripts/app.js";
       });
       if (res.ok) {
         statusState.is_locked = true;
-        showLockVeil();
         if (bc) bc.postMessage({ type: "LOCKED" });
+        performDocumentLockout();
       }
-    } catch (_) {}
+    } catch (_) {
+      performDocumentLockout();
+    }
   }
 
   // ---------------------------------------------------------------------------
-  // Non-destructive Lock Veil Overlay
+  // Fallback In-Place Veil Overlay
   // ---------------------------------------------------------------------------
   function showLockVeil() {
     ensureStyles();
+    hideCanvasElements();
+
     if (document.getElementById("comfy-lock-veil")) return;
 
     const veil = document.createElement("div");
     veil.id = "comfy-lock-veil";
 
-    // Trap keyboard and mouse events
     const blockEvent = (e) => {
-      // Allow typing into password input
       if (e.target && e.target.id === "cvlVeilPw") return;
       e.stopPropagation();
     };
@@ -282,6 +399,7 @@ import { app } from "../../../scripts/app.js";
     `;
 
     document.body.appendChild(veil);
+    attachAntiTamperGuard(veil);
 
     const input = veil.querySelector("#cvlVeilPw");
     const errText = veil.querySelector("#cvlVeilErr");
@@ -301,7 +419,10 @@ import { app } from "../../../scripts/app.js";
       try {
         const res = await fetch("/comfy-lock/unlock", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            [CSRF_HEADER]: statusState.csrf_token || "",
+          },
           body: JSON.stringify({ password: pw }),
         });
         const data = await res.json().catch(() => ({}));
@@ -310,6 +431,7 @@ import { app } from "../../../scripts/app.js";
           hideLockVeil();
           updateButtonLabel();
           if (bc) bc.postMessage({ type: "UNLOCKED" });
+          window.location.replace("/");
         } else {
           input.value = "";
           errText.textContent = data.error || "Incorrect password.";
@@ -326,8 +448,18 @@ import { app } from "../../../scripts/app.js";
   }
 
   function hideLockVeil() {
+    if (antiTamperObserver) {
+      antiTamperObserver.disconnect();
+      antiTamperObserver = null;
+    }
     const veil = document.getElementById("comfy-lock-veil");
     if (veil) veil.remove();
+
+    // Restore canvas display
+    const canvas = document.getElementById("graph-canvas");
+    if (canvas) canvas.style.removeProperty("display");
+    const litegraphs = document.querySelectorAll(".litegraph, #litegraph, canvas");
+    litegraphs.forEach((el) => el.style.removeProperty("display"));
   }
 
   // ---------------------------------------------------------------------------
@@ -367,7 +499,7 @@ import { app } from "../../../scripts/app.js";
           <div class="cvl-form-row">
             <label for="cvlRestartMode">Startup Persistence Mode</label>
             <select class="cvl-input" id="cvlRestartMode" style="color: #fff; background: #11141e;">
-              <option value="persist" ${statusState.settings?.restart_mode === 'persist' ? 'selected' : ''}>Persist (remember if locked or unlocked)</option>
+              <option value="persist" ${statusState.settings?.restart_mode === 'persist' ? 'selected' : ''}>Persist (remember if locked or unlocked across restarts)</option>
               <option value="always_locked" ${statusState.settings?.restart_mode === 'always_locked' ? 'selected' : ''}>Always Locked after server restart</option>
               <option value="always_unlocked" ${statusState.settings?.restart_mode === 'always_unlocked' ? 'selected' : ''}>Always Unlocked after server restart</option>
             </select>
@@ -387,6 +519,10 @@ import { app } from "../../../scripts/app.js";
           <button type="submit" class="cvl-submit-btn" id="cvlSaveBtn">Save Settings</button>
           <div class="cvl-error-text" id="cvlModalMsg"></div>
         </form>
+
+        <div style="margin-top: 18px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 11.5px; color: #6b7280; line-height: 1.45;">
+          <strong>Lost password?</strong> Run <code>EMERGENCY_UNLOCK.bat</code> in <code>custom_nodes/ComfyUI-Lock/</code> or create an empty file named <code>UNLOCK_NOW</code> in <code>user/default/ComfyUI-Lock/</code>.
+        </div>
       </div>
     `;
 
@@ -407,7 +543,6 @@ import { app } from "../../../scripts/app.js";
       const autoLock = parseInt(backdrop.querySelector("#cvlAutoLock")?.value || "0", 10);
 
       try {
-        // Handle password setting or updating
         if (!hasPw && newPw) {
           const res = await fetch("/comfy-lock/setup", {
             method: "POST",
@@ -435,7 +570,6 @@ import { app } from "../../../scripts/app.js";
           if (!res.ok) throw new Error(data.error || "Failed to change password.");
         }
 
-        // Update settings
         const setRes = await fetch("/comfy-lock/settings", {
           method: "POST",
           headers: {
@@ -477,55 +611,153 @@ import { app } from "../../../scripts/app.js";
     }
   }
 
-  function injectTopbarButtons() {
+  function injectTopbarButtons(allowFloatingFallback = false) {
     ensureStyles();
-    if (document.getElementById("comfy-lock-topbar-group")) return;
+    const existing = document.getElementById("comfy-lock-topbar-group");
 
-    const group = document.createElement("div");
-    group.id = "comfy-lock-topbar-group";
-    group.className = "cvl-topbar-group";
-
-    lockBtnEl = document.createElement("button");
-    lockBtnEl.type = "button";
-    lockBtnEl.className = "cvl-btn";
-    lockBtnEl.textContent = "🔒 Lock";
-    lockBtnEl.onclick = () => {
-      if (statusState.has_password) {
-        triggerLock();
-      } else {
-        openSettingsModal();
-      }
-    };
-
-    const settingsBtn = document.createElement("button");
-    settingsBtn.type = "button";
-    settingsBtn.className = "cvl-btn cvl-btn-icon";
-    settingsBtn.textContent = "⚙️";
-    settingsBtn.title = "Lock Settings";
-    settingsBtn.onclick = () => openSettingsModal();
-
-    group.appendChild(lockBtnEl);
-    group.appendChild(settingsBtn);
-    updateButtonLabel();
-
-    // Mount to ComfyUI V2 Vue Topbar or classic menu
-    const target =
-      comfyApp?.menu?.settingsGroup?.element ||
+    const menuSettingsEl = comfyApp?.menu?.settingsGroup?.element;
+    const menuActionsEl = comfyApp?.menu?.actionsGroup?.element;
+    const v2Container =
       document.querySelector(".comfyui-menu-right") ||
       document.querySelector(".p-menubar-end") ||
-      document.querySelector(".comfy-menu");
+      document.querySelector(".action-bar") ||
+      document.querySelector(".comfyui-menu");
+    const classicMenu = document.querySelector(".comfy-menu");
 
-    if (target) {
-      if (target.parentNode && comfyApp?.menu?.settingsGroup?.element === target) {
-        target.before(group);
-      } else {
-        target.prepend(group);
+    if (existing && !existing.classList.contains("cvl-floating-pill")) {
+      updateButtonLabel();
+      return;
+    }
+
+    let group = existing;
+    if (!group) {
+      group = document.createElement("div");
+      group.id = "comfy-lock-topbar-group";
+      group.className = "cvl-topbar-group";
+
+      lockBtnEl = document.createElement("button");
+      lockBtnEl.type = "button";
+      lockBtnEl.className = "cvl-btn";
+      lockBtnEl.textContent = "🔒 Lock";
+      lockBtnEl.onclick = () => {
+        if (statusState.has_password) {
+          triggerLock();
+        } else {
+          openSettingsModal("Please set a password first to enable screen locking.");
+        }
+      };
+
+      const settingsBtn = document.createElement("button");
+      settingsBtn.type = "button";
+      settingsBtn.className = "cvl-btn cvl-btn-icon";
+      settingsBtn.textContent = "⚙️";
+      settingsBtn.title = "Lock Settings";
+      settingsBtn.onclick = () => openSettingsModal();
+
+      group.appendChild(lockBtnEl);
+      group.appendChild(settingsBtn);
+    }
+    updateButtonLabel();
+
+    // 1. Try mounting before ComfyUI V2 settings button group
+    if (menuSettingsEl && menuSettingsEl.parentNode) {
+      if (group.classList.contains("cvl-floating-pill")) {
+        group.classList.remove("cvl-floating-pill");
+        group.style.cssText = "";
       }
-    } else {
-      // Sleek fallback pill in top right
-      group.style.cssText = "position:fixed;top:10px;right:14px;z-index:9999;";
+      menuSettingsEl.before(group);
+      return;
+    }
+
+    // 2. Try mounting after ComfyUI V2 action group
+    if (menuActionsEl && menuActionsEl.parentNode) {
+      if (group.classList.contains("cvl-floating-pill")) {
+        group.classList.remove("cvl-floating-pill");
+        group.style.cssText = "";
+      }
+      menuActionsEl.after(group);
+      return;
+    }
+
+    // 3. Try mounting into modern menu DOM container
+    if (v2Container) {
+      if (group.classList.contains("cvl-floating-pill")) {
+        group.classList.remove("cvl-floating-pill");
+        group.style.cssText = "";
+      }
+      v2Container.prepend(group);
+      return;
+    }
+
+    // 4. Try mounting into classic floating menu
+    if (classicMenu) {
+      if (group.classList.contains("cvl-floating-pill")) {
+        group.classList.remove("cvl-floating-pill");
+        group.style.cssText = "";
+      }
+      group.style.marginTop = "6px";
+      classicMenu.appendChild(group);
+      return;
+    }
+
+    // 5. Fallback floating pill in top-right if neither menu exists yet
+    if (allowFloatingFallback && !document.getElementById("comfy-lock-topbar-group")) {
+      group.classList.add("cvl-floating-pill");
+      group.style.cssText =
+        "position:fixed;top:10px;right:14px;z-index:9999;background:rgba(18,22,32,0.92);padding:4px 8px;border-radius:10px;border:1px solid rgba(255,255,255,0.15);box-shadow:0 8px 24px rgba(0,0,0,0.6);";
       document.body.appendChild(group);
     }
+  }
+
+  function registerComfySettings() {
+    const activeApp = comfyApp || window.app || app;
+    if (!activeApp?.ui?.settings || typeof activeApp.ui.settings.addSetting !== "function") {
+      return;
+    }
+    try {
+      activeApp.ui.settings.addSetting({
+        id: "ComfyUI.Lock.Settings",
+        name: "🛡️ ComfyUI-Lock: Screen Lock Settings",
+        type: () => {
+          const btn = document.createElement("button");
+          btn.className = "cvl-btn";
+          btn.textContent = "Open Lock Settings...";
+          btn.type = "button";
+          btn.onclick = () => openSettingsModal();
+          return btn;
+        },
+      });
+    } catch (_) {}
+
+    try {
+      activeApp.ui.settings.addSetting({
+        id: "ComfyUI.Lock.RestartMode",
+        name: "🛡️ ComfyUI-Lock: Startup Persistence Mode",
+        type: "combo",
+        defaultValue: statusState.settings?.restart_mode || "persist",
+        options: [
+          { value: "persist", text: "Persist (remember if locked or unlocked across restarts)" },
+          { value: "always_locked", text: "Always Locked after server restart" },
+          { value: "always_unlocked", text: "Always Unlocked after server restart" },
+        ],
+        onChange: async (newVal) => {
+          if (newVal) {
+            try {
+              await fetch("/comfy-lock/settings", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  [CSRF_HEADER]: statusState.csrf_token || "",
+                },
+                body: JSON.stringify({
+                  settings: { restart_mode: newVal },
+                }),
+              });
+            } catch (_) {}
+          }
+        },
+      });
+    } catch (_) {}
   }
 
   // ---------------------------------------------------------------------------
@@ -538,13 +770,51 @@ import { app } from "../../../scripts/app.js";
     }
   });
 
-  comfyApp.registerExtension({
+  const activeApp = comfyApp || window.app || app;
+  activeApp.registerExtension({
     name: "ComfyUI.Lock",
+    commands: [
+      {
+        id: "Comfy.Lock.LockNow",
+        label: "🔒 Lock ComfyUI Screen",
+        icon: "pi pi-lock",
+        function: () => {
+          if (statusState.has_password) {
+            triggerLock();
+          } else {
+            openSettingsModal("Please set a password first to enable screen locking.");
+          }
+        },
+      },
+      {
+        id: "Comfy.Lock.OpenSettings",
+        label: "🛡️ ComfyUI-Lock Settings",
+        icon: "pi pi-cog",
+        function: () => {
+          openSettingsModal();
+        },
+      },
+    ],
+    init() {
+      registerComfySettings();
+    },
     async setup() {
       await fetchStatus();
-      injectTopbarButtons();
-      setTimeout(injectTopbarButtons, 1000);
-      setTimeout(injectTopbarButtons, 2500);
+      registerComfySettings();
+      injectTopbarButtons(false);
+
+      // Periodically check for menu mounting during initial page load
+      let attempts = 0;
+      const pollInterval = setInterval(() => {
+        attempts++;
+        injectTopbarButtons(attempts >= 3);
+        if (attempts >= 15) {
+          clearInterval(pollInterval);
+        }
+      }, 500);
+
+      // Poll status every 3.5 seconds
+      setInterval(fetchStatus, 3500);
     },
   });
 })();

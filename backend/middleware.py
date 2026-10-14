@@ -82,12 +82,21 @@ def create_vaultlock_middleware(state: VaultLockState, prompt_server: Optional[A
         # 2. Path normalization
         norm_path = normalize_request_path(request.path)
 
+        q_rem = 0
+        if prompt_server is not None:
+            pq = getattr(prompt_server, "prompt_queue", None)
+            if pq is not None and hasattr(pq, "get_tasks_remaining"):
+                try:
+                    q_rem = int(pq.get_tasks_remaining())
+                except Exception:
+                    pass
+
         # 3. Always allow public lock endpoints and frontend extension static files
         if any(norm_path.startswith(prefix) for prefix in ALLOWED_UNAUTHENTICATED_PREFIXES):
             if norm_path in ("/comfy-lock", "/comfy-lock/screen", "/api/comfy-lock", "/api/comfy-lock/screen"):
                 if not state.is_locked:
                     raise web.HTTPFound(location="/", headers={"Cache-Control": "no-store"})
-                html = render_lock_page_html(state.csrf_token)
+                html = render_lock_page_html(state.csrf_token, queue_remaining=q_rem, is_generating=(q_rem > 0))
                 return web.Response(
                     text=html,
                     content_type="text/html",
@@ -115,7 +124,7 @@ def create_vaultlock_middleware(state: VaultLockState, prompt_server: Optional[A
 
         # Browser document navigation gets the standalone lock screen HTML
         if _is_html_navigation(request, norm_path):
-            html = render_lock_page_html(state.csrf_token)
+            html = render_lock_page_html(state.csrf_token, queue_remaining=q_rem, is_generating=(q_rem > 0))
             return web.Response(
                 text=html,
                 content_type="text/html",
