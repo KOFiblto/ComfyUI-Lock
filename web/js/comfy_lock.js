@@ -599,8 +599,12 @@ import { app } from "../../../scripts/app.js";
   // Topbar Button & UI Integration
   // ---------------------------------------------------------------------------
   let lockBtnEl = null;
+  let topbarGroupEl = null;
 
   function updateButtonLabel() {
+    if (!lockBtnEl) {
+      lockBtnEl = topbarGroupEl?.querySelector?.(".cvl-btn");
+    }
     if (!lockBtnEl) return;
     if (statusState.has_password) {
       lockBtnEl.textContent = "🔒 Lock";
@@ -611,9 +615,43 @@ import { app } from "../../../scripts/app.js";
     }
   }
 
+  function cleanupDuplicateGroups() {
+    const shadowRoot = comfyApp?.menu?.element?.getRootNode?.();
+    const shadowMatches = shadowRoot?.querySelectorAll?.("#comfy-lock-topbar-group, .cvl-topbar-group") || [];
+    const docMatches = document.querySelectorAll("#comfy-lock-topbar-group, .cvl-topbar-group") || [];
+
+    const list = [...Array.from(docMatches), ...Array.from(shadowMatches)];
+    const unique = [];
+    for (const el of list) {
+      if (!unique.includes(el)) {
+        unique.push(el);
+      }
+    }
+    // Remove any extra duplicates
+    if (unique.length > 1) {
+      for (let i = 1; i < unique.length; i++) {
+        unique[i].remove();
+      }
+    }
+    return unique[0] || null;
+  }
+
   function injectTopbarButtons(allowFloatingFallback = false) {
     ensureStyles();
-    const existing = document.getElementById("comfy-lock-topbar-group");
+
+    // Deduplicate any existing groups in regular DOM or shadow DOM
+    const existing = cleanupDuplicateGroups();
+    if (existing && !existing.classList.contains("cvl-floating-pill")) {
+      topbarGroupEl = existing;
+      lockBtnEl = existing.querySelector(".cvl-btn");
+      updateButtonLabel();
+      return true;
+    }
+
+    if (topbarGroupEl && topbarGroupEl.isConnected && !topbarGroupEl.classList.contains("cvl-floating-pill")) {
+      updateButtonLabel();
+      return true;
+    }
 
     const menuSettingsEl = comfyApp?.menu?.settingsGroup?.element;
     const menuActionsEl = comfyApp?.menu?.actionsGroup?.element;
@@ -624,12 +662,7 @@ import { app } from "../../../scripts/app.js";
       document.querySelector(".comfyui-menu");
     const classicMenu = document.querySelector(".comfy-menu");
 
-    if (existing && !existing.classList.contains("cvl-floating-pill")) {
-      updateButtonLabel();
-      return;
-    }
-
-    let group = existing;
+    let group = existing || topbarGroupEl;
     if (!group) {
       group = document.createElement("div");
       group.id = "comfy-lock-topbar-group";
@@ -657,6 +690,7 @@ import { app } from "../../../scripts/app.js";
       group.appendChild(lockBtnEl);
       group.appendChild(settingsBtn);
     }
+    topbarGroupEl = group;
     updateButtonLabel();
 
     // 1. Try mounting before ComfyUI V2 settings button group
@@ -666,7 +700,7 @@ import { app } from "../../../scripts/app.js";
         group.style.cssText = "";
       }
       menuSettingsEl.before(group);
-      return;
+      return true;
     }
 
     // 2. Try mounting after ComfyUI V2 action group
@@ -676,7 +710,7 @@ import { app } from "../../../scripts/app.js";
         group.style.cssText = "";
       }
       menuActionsEl.after(group);
-      return;
+      return true;
     }
 
     // 3. Try mounting into modern menu DOM container
@@ -686,7 +720,7 @@ import { app } from "../../../scripts/app.js";
         group.style.cssText = "";
       }
       v2Container.prepend(group);
-      return;
+      return true;
     }
 
     // 4. Try mounting into classic floating menu
@@ -697,16 +731,19 @@ import { app } from "../../../scripts/app.js";
       }
       group.style.marginTop = "6px";
       classicMenu.appendChild(group);
-      return;
+      return true;
     }
 
     // 5. Fallback floating pill in top-right if neither menu exists yet
-    if (allowFloatingFallback && !document.getElementById("comfy-lock-topbar-group")) {
+    if (allowFloatingFallback && !topbarGroupEl?.isConnected) {
       group.classList.add("cvl-floating-pill");
       group.style.cssText =
         "position:fixed;top:10px;right:14px;z-index:9999;background:rgba(18,22,32,0.92);padding:4px 8px;border-radius:10px;border:1px solid rgba(255,255,255,0.15);box-shadow:0 8px 24px rgba(0,0,0,0.6);";
       document.body.appendChild(group);
+      return false;
     }
+
+    return false;
   }
 
   function registerComfySettings() {
@@ -795,23 +832,31 @@ import { app } from "../../../scripts/app.js";
         },
       },
     ],
+    menuCommands: [
+      {
+        path: ["Extensions", "ComfyUI-Lock"],
+        commands: ["Comfy.Lock.LockNow", "Comfy.Lock.OpenSettings"],
+      },
+    ],
     init() {
       registerComfySettings();
     },
     async setup() {
       await fetchStatus();
       registerComfySettings();
-      injectTopbarButtons(false);
+      const mounted = injectTopbarButtons(false);
 
-      // Periodically check for menu mounting during initial page load
-      let attempts = 0;
-      const pollInterval = setInterval(() => {
-        attempts++;
-        injectTopbarButtons(attempts >= 3);
-        if (attempts >= 15) {
-          clearInterval(pollInterval);
-        }
-      }, 500);
+      // Periodically check for menu mounting during initial page load, stop once mounted
+      if (!mounted) {
+        let attempts = 0;
+        const pollInterval = setInterval(() => {
+          attempts++;
+          const done = injectTopbarButtons(attempts >= 3);
+          if (done || attempts >= 10) {
+            clearInterval(pollInterval);
+          }
+        }, 500);
+      }
 
       // Poll status every 3.5 seconds
       setInterval(fetchStatus, 3500);
