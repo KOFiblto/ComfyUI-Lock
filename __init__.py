@@ -1,6 +1,6 @@
 """
 ComfyUI-Lock
-Screen and API lock extension for ComfyUI.
+Screen, API lock, and Remote / LAN Access Policy extension for ComfyUI.
 """
 
 import logging
@@ -41,10 +41,12 @@ def _setup_prompt_server() -> None:
         status_label = "LOCKED" if state.is_locked else "UNLOCKED"
         pw_label = "configured" if state.has_password() else "not set"
         logger.info(
-            "[ComfyUI-Lock] Active (state=%s, password=%s, restart_mode=%s)",
+            "[ComfyUI-Lock] Active (state=%s, password=%s, lock_mode=%s, restart_mode=%s, network_policy=%s)",
             status_label,
             pw_label,
+            state.settings.get("lock_mode", "in_place"),
             state.settings.get("restart_mode", "persist"),
+            state.get_network_policy().get("mode", "allow_all"),
         )
     except ImportError:
         pass

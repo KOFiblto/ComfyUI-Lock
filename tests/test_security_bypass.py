@@ -1,45 +1,52 @@
 """
 Integration and security tests for ComfyUI-Lock:
 1. Route protection while locked (401 for API, lock page for document navigation)
-2. Real session cookie authentication:
-   - Unauthenticated request is rejected (401)
-   - Browser with valid session cookie passes through (200)
-   - Browser B without session cookie remains rejected (401)
-   - Locking server immediately invalidates existing session cookies
-3. Path traversal & percent-encoding defense
+2. Real session cookie authentication & isolation
+3. Path traversal, prefix confusion, & percent-encoding defense
 4. CSRF protection on mutation routes
-5. Progressive rate-limiting against brute force
-6. WebSocket allowed through so reconnect loops are preserved
+5. Pending lock rollback on aborted navigation
+6. Progressive rate-limiting against brute force
+7. WebSocket allowed through when locked
+8. Exact shared JSON API contract (status, setup, lock, unlock, settings, password)
+9. XSS escaping on lock page HTML
 """
 
-import asyncio
 import os
 import shutil
 import sys
+import tempfile
 import unittest
-import uuid
 import aiohttp
 from aiohttp import web
+import yarl
 
 sys.path.insert(0, os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from backend.lock_page import render_lock_page_html, render_remote_blocked_html
 from backend.routes import CSRF_HEADER_NAME, setup_vaultlock_on_app
-from backend.state import VaultLockState, resolve_user_data_dir
+from backend.state import VaultLockState
+
+
+class _MockQueue:
+    def get_current_queue(self):
+        return (["job1"], ["job2", "job3"])
+
+    def get_tasks_remaining(self):
+        return 3
+
+
+class _MockPromptServer:
+    prompt_queue = _MockQueue()
 
 
 class TestSecurityAndSessionAuth(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        base_dir = resolve_user_data_dir()
-        self.test_dir = os.path.join(base_dir, "_test_runs", f"sec_{uuid.uuid4().hex[:10]}")
-        os.makedirs(self.test_dir, exist_ok=True)
-
+        self.test_dir = tempfile.mkdtemp(prefix="comfy_lock_sec_")
         self.state = VaultLockState(user_dir=self.test_dir)
         self.app = web.Application()
 
-        # Install middleware and routes
-        setup_vaultlock_on_app(self.app, self.state)
+        setup_vaultlock_on_app(self.app, self.state, prompt_server=_MockPromptServer())
 
-        # Mock protected ComfyUI endpoints
         rt = web.RouteTableDef()
 
         @rt.get("/")
@@ -50,9 +57,9 @@ class TestSecurityAndSessionAuth(unittest.IsolatedAsyncioTestCase):
         async def handle_history(request):
             return web.json_response({"workflows": ["secret_workflow_data"]})
 
-        @rt.get("/view")
-        async def handle_view(request):
-            return web.Response(text="PNG_IMAGE_BYTES", content_type="image/png")
+        @rt.get("/comfy-lock-evil")
+        async def handle_prefix_confusion(request):
+            return web.json_response({"secret": True})
 
         @rt.get("/ws")
         async def handle_ws(request):
@@ -74,14 +81,7 @@ class TestSecurityAndSessionAuth(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.runner.cleanup()
-        if os.path.exists(self.test_dir):
-            shutil.rmtree(self.test_dir, ignore_errors=True)
-        parent = os.path.dirname(self.test_dir)
-        if os.path.exists(parent) and not os.listdir(parent):
-            try:
-                os.rmdir(parent)
-            except OSError:
-                pass
+        shutil.rmtree(self.test_dir, ignore_errors=True)
 
     async def _setup_password_and_get_csrf(self, session: aiohttp.ClientSession, password: str = "TestPass123!") -> str:
         async with session.get(f"{self.base_url}/comfy-lock/status") as r:
@@ -91,87 +91,143 @@ class TestSecurityAndSessionAuth(unittest.IsolatedAsyncioTestCase):
 
         async with session.post(
             f"{self.base_url}/comfy-lock/setup",
-            json={"new_password": password},
+            json={"password": password},
             headers={CSRF_HEADER_NAME: csrf},
         ) as r:
             self.assertEqual(r.status, 200)
+            setup_data = await r.json()
+            self.assertEqual(setup_data["status"], "ok")
+            self.assertTrue(setup_data["configured"])
 
         return csrf
 
+    async def test_status_api_contract(self):
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{self.base_url}/comfy-lock/status") as r:
+                self.assertEqual(r.status, 200)
+                data = await r.json()
+
+            self.assertFalse(data["locked"])
+            self.assertFalse(data["configured"])
+            self.assertFalse(data["authenticated"])
+            self.assertEqual(data["restart_mode"], "persist")
+            self.assertEqual(data["lock_mode"], "in_place")
+            self.assertEqual(data["auto_lock_minutes"], 0)
+            self.assertEqual(data["queue_running"], 1)
+            self.assertEqual(data["queue_pending"], 2)
+            self.assertTrue(data["client_is_local"])
+            self.assertEqual(data["network_policy"]["mode"], "allow_all")
+            self.assertIn("listen_address", data["network_exposure"])
+            self.assertIn("summary", data["network_exposure"])
+
+    async def test_settings_flat_and_nested_and_validation(self):
+        async with aiohttp.ClientSession() as session:
+            csrf = await self._setup_password_and_get_csrf(session, "SettingsPass!1")
+
+            # Flat payload (shared API contract)
+            async with session.post(
+                f"{self.base_url}/comfy-lock/settings",
+                json={"lock_mode": "hard_unload", "restart_mode": "always_locked", "auto_lock_minutes": 15},
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                data = await r.json()
+                self.assertEqual(data["lock_mode"], "hard_unload")
+                self.assertEqual(data["restart_mode"], "always_locked")
+                self.assertEqual(data["auto_lock_minutes"], 15)
+
+            # Nested payload compatibility
+            async with session.post(
+                f"{self.base_url}/comfy-lock/settings",
+                json={"settings": {"lock_mode": "in_place"}},
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                data = await r.json()
+                self.assertEqual(data["lock_mode"], "in_place")
+
+            # Invalid lock_mode -> 400
+            async with session.post(
+                f"{self.base_url}/comfy-lock/settings",
+                json={"lock_mode": "bogus_mode"},
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 400)
+
     async def test_session_cookie_authentication_and_isolation(self):
-        """
-        Verify real session-based authentication:
-        - Unlocking browser A issues a cookie.
-        - Browser A can access protected APIs.
-        - Browser B (lacking cookie) is REJECTED with 401.
-        - Locking server invalidates Browser A's cookie immediately.
-        """
         jar_a = aiohttp.CookieJar(unsafe=True)
         jar_b = aiohttp.CookieJar(unsafe=True)
         async with aiohttp.ClientSession(cookie_jar=jar_a) as session_a, aiohttp.ClientSession(cookie_jar=jar_b) as session_b:
             csrf = await self._setup_password_and_get_csrf(session_a, "SecurePass123!")
 
-            # Lock the server
             async with session_a.post(
                 f"{self.base_url}/comfy-lock/lock",
                 headers={CSRF_HEADER_NAME: csrf},
             ) as r:
                 self.assertEqual(r.status, 200)
+                lock_data = await r.json()
+                self.assertEqual(lock_data["status"], "locked")
+                self.assertTrue(lock_data["locked"])
+                self.assertEqual(lock_data["lock_mode"], "in_place")
 
-            # Both session A and B are locked out initially
             async with session_a.get(f"{self.base_url}/history") as r:
                 self.assertEqual(r.status, 401)
             async with session_b.get(f"{self.base_url}/history") as r:
                 self.assertEqual(r.status, 401)
 
-            # Session A unlocks with correct password
             async with session_a.post(
                 f"{self.base_url}/comfy-lock/unlock",
                 json={"password": "SecurePass123!"},
             ) as r:
                 self.assertEqual(r.status, 200)
-                import yarl
-                self.assertIn("comfy_lock_session", session_a.cookie_jar.filter_cookies(yarl.URL(self.base_url)))
+                unlock_data = await r.json()
+                self.assertEqual(unlock_data["status"], "unlocked")
+                self.assertFalse(unlock_data["locked"])
+                self.assertTrue(unlock_data["authenticated"])
+                cookies = session_a.cookie_jar.filter_cookies(yarl.URL(self.base_url))
+                self.assertIn("comfy_lock_session", cookies)
 
-            # Session A can now access protected APIs!
             async with session_a.get(f"{self.base_url}/history") as r:
                 self.assertEqual(r.status, 200)
                 data = await r.json()
                 self.assertIn("secret_workflow_data", data["workflows"])
 
-            # Session B (e.g. other user on LAN) has NO session cookie -> MUST BE 401!
+            # Browser B without cookie stays rejected
             async with session_b.get(f"{self.base_url}/history") as r:
                 self.assertEqual(r.status, 401)
 
-            # Now Session A locks the server again
+            # Re-locking invalidates Browser A's cookie immediately
             async with session_a.post(
                 f"{self.base_url}/comfy-lock/lock",
                 headers={CSRF_HEADER_NAME: csrf},
             ) as r:
                 self.assertEqual(r.status, 200)
 
-            # Session A's old session cookie is now invalidated!
             async with session_a.get(f"{self.base_url}/history") as r:
                 self.assertEqual(r.status, 401)
 
+    async def test_prefix_confusion_blocked_when_locked(self):
+        async with aiohttp.ClientSession() as session:
+            csrf = await self._setup_password_and_get_csrf(session, "PrefixPass123!")
+            await session.post(f"{self.base_url}/comfy-lock/lock", headers={CSRF_HEADER_NAME: csrf})
+
+            async with session.get(f"{self.base_url}/comfy-lock-evil") as r:
+                self.assertEqual(r.status, 401)
+
     async def test_websocket_preserved_while_locked(self):
-        """WebSocket requests must connect and not be brutally killed or blocked with 403."""
         async with aiohttp.ClientSession() as session:
             csrf = await self._setup_password_and_get_csrf(session, "SocketPass123!")
             await session.post(f"{self.base_url}/comfy-lock/lock", headers={CSRF_HEADER_NAME: csrf})
 
-            # Connect websocket while locked
             async with session.ws_connect(f"{self.base_url}/ws") as ws:
                 msg = await ws.receive_str()
                 self.assertEqual(msg, "connected")
 
     async def test_html_navigation_shows_lock_page(self):
-        """Browser navigation (GET /) receives lock page HTML when locked."""
         async with aiohttp.ClientSession() as session:
             csrf = await self._setup_password_and_get_csrf(session, "NavPass123!")
             await session.post(f"{self.base_url}/comfy-lock/lock", headers={CSRF_HEADER_NAME: csrf})
 
-            # Fresh unauthenticated session navigates to /
             async with aiohttp.ClientSession() as anon_session:
                 async with anon_session.get(
                     f"{self.base_url}/",
@@ -182,37 +238,72 @@ class TestSecurityAndSessionAuth(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("ComfyUI Screen Locked", text)
 
     async def test_path_traversal_and_encoding_defense(self):
-        """Percent-encoded and path-traversal attempts to access protected routes are blocked."""
         async with aiohttp.ClientSession() as session:
             csrf = await self._setup_password_and_get_csrf(session, "PathPass123!")
             await session.post(f"{self.base_url}/comfy-lock/lock", headers={CSRF_HEADER_NAME: csrf})
 
-            # %68istory = history
             async with session.get(f"{self.base_url}/%68istory") as r:
                 self.assertEqual(r.status, 401)
 
-            # /comfy-lock/../history
             async with session.get(f"{self.base_url}/comfy-lock/../history") as r:
                 self.assertEqual(r.status, 401)
 
     async def test_csrf_protection_on_mutations(self):
-        """Mutation routes require valid CSRF token."""
         async with aiohttp.ClientSession() as session:
             await self._setup_password_and_get_csrf(session, "CsrfPass123!")
 
-            # Missing CSRF header on lock
             async with session.post(f"{self.base_url}/comfy-lock/lock") as r:
                 self.assertEqual(r.status, 403)
 
-            # Invalid CSRF header
             async with session.post(
                 f"{self.base_url}/comfy-lock/lock",
                 headers={CSRF_HEADER_NAME: "wrong_token"},
             ) as r:
                 self.assertEqual(r.status, 403)
 
+    async def test_cancel_pending_lock_rolls_back_aborted_navigation(self):
+        async with aiohttp.ClientSession() as session:
+            csrf = await self._setup_password_and_get_csrf(session, "CancelNavPass!1")
+
+            async with session.post(
+                f"{self.base_url}/comfy-lock/lock",
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 200)
+
+            async with session.post(f"{self.base_url}/comfy-lock/cancel-lock") as r:
+                self.assertEqual(r.status, 403)
+
+            async with session.post(
+                f"{self.base_url}/comfy-lock/cancel-lock",
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                data = await r.json()
+                self.assertTrue(data["cancelled"])
+
+            async with session.get(f"{self.base_url}/history") as r:
+                self.assertEqual(r.status, 200)
+
+            async with session.post(
+                f"{self.base_url}/comfy-lock/lock",
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 200)
+
+            async with session.get(f"{self.base_url}/comfy-lock") as r:
+                self.assertEqual(r.status, 200)
+
+            async with session.post(
+                f"{self.base_url}/comfy-lock/cancel-lock",
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 409)
+
+            async with session.get(f"{self.base_url}/history") as r:
+                self.assertEqual(r.status, 401)
+
     async def test_brute_force_rate_limiting(self):
-        """Failed unlock attempts trigger progressive lockout (429)."""
         async with aiohttp.ClientSession() as session:
             csrf = await self._setup_password_and_get_csrf(session, "RateLimitPass!1")
             await session.post(f"{self.base_url}/comfy-lock/lock", headers={CSRF_HEADER_NAME: csrf})
@@ -224,7 +315,6 @@ class TestSecurityAndSessionAuth(unittest.IsolatedAsyncioTestCase):
                 ) as r:
                     self.assertEqual(r.status, 401)
 
-            # 4th wrong attempt triggers lockout
             async with session.post(
                 f"{self.base_url}/comfy-lock/unlock",
                 json={"password": "WrongPass4"},
@@ -233,12 +323,51 @@ class TestSecurityAndSessionAuth(unittest.IsolatedAsyncioTestCase):
                 data = await r.json()
                 self.assertGreater(data.get("lockout_remaining", 0), 0)
 
-            # Subsequent attempt during lockout returns 429
             async with session.post(
                 f"{self.base_url}/comfy-lock/unlock",
                 json={"password": "WrongPass5"},
             ) as r:
                 self.assertEqual(r.status, 429)
+
+    async def test_change_password_revokes_other_sessions(self):
+        jar_a = aiohttp.CookieJar(unsafe=True)
+        jar_b = aiohttp.CookieJar(unsafe=True)
+        async with aiohttp.ClientSession(cookie_jar=jar_a) as session_a, aiohttp.ClientSession(cookie_jar=jar_b) as session_b:
+            csrf = await self._setup_password_and_get_csrf(session_a, "OldPass123!")
+            await session_a.post(f"{self.base_url}/comfy-lock/lock", headers={CSRF_HEADER_NAME: csrf})
+
+            await session_a.post(f"{self.base_url}/comfy-lock/unlock", json={"password": "OldPass123!"})
+            await session_b.post(f"{self.base_url}/comfy-lock/unlock", json={"password": "OldPass123!"})
+
+            async with session_a.post(
+                f"{self.base_url}/comfy-lock/password",
+                json={"current_password": "OldPass123!", "new_password": "NewStrongPass!9"},
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 200)
+
+            # Session A gets rotated valid cookie, Session B is immediately revoked
+            async with session_a.get(f"{self.base_url}/history") as r:
+                self.assertEqual(r.status, 200)
+            async with session_b.get(f"{self.base_url}/history") as r:
+                self.assertEqual(r.status, 401)
+
+            # Too-short new password returns 400
+            async with session_a.post(
+                f"{self.base_url}/comfy-lock/password",
+                json={"current_password": "NewStrongPass!9", "new_password": "a"},
+                headers={CSRF_HEADER_NAME: csrf},
+            ) as r:
+                self.assertEqual(r.status, 400)
+
+    def test_lock_and_blocked_pages_escape_xss(self):
+        evil = '";alert(1);//<script>alert(2)</script>'
+        lock_html = render_lock_page_html(evil, queue_remaining=2, is_generating=True)
+        self.assertNotIn("<script>alert(2)</script>", lock_html)
+
+        blocked_html = render_remote_blocked_html(client_ip="<img src=x onerror=alert(1)>", reason="blacklisted")
+        self.assertNotIn("<img src=x onerror=alert(1)>", blocked_html)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", blocked_html)
 
 
 if __name__ == "__main__":

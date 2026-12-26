@@ -1,8 +1,13 @@
 /**
  * ComfyUI-Lock — Frontend Extension
  *
- * True document-level lockout, anti-tamper DevTools protection,
- * zero workflow data loss autosave, and premium glassmorphic styling.
+ * Features:
+ * - Zero-reload Instant In-Place Lock Veil (default) with anti-tamper guard
+ * - Optional Hard Page Unload mode (/comfy-lock) with cancel rollback
+ * - Clean ComfyUI 1.61+ topbar, settings, and semantic Dark/Light theming
+ * - Two-tab modal: Screen Lock settings & LAN / Remote Access Policy UI
+ * - Multi-tab BroadcastChannel sync, inactivity auto-lock, rate-limit countdown
+ * - Zero innerHTML / Zero XSS (strict createElement + textContent DOM building)
  */
 
 import { app } from "../../../scripts/app.js";
@@ -15,34 +20,398 @@ import { app } from "../../../scripts/app.js";
 
   const comfyApp = window?.comfyAPI?.app?.app || app;
   const CSRF_HEADER = "X-ComfyLock-CSRF-Token";
+  const VEIL_ID = "comfy-lock-veil";
+  const MODAL_ID = "cvl-settings-modal";
+  const TOPBAR_ID = "comfy-lock-topbar-group";
+  const STYLE_ID = "comfy-lock-styles";
+  const NON_RENDER_TAGS = new Set(["SCRIPT", "STYLE", "LINK", "META", "TEMPLATE", "NOSCRIPT"]);
+  const VALID_LOCK_MODES = new Set(["in_place", "hard_unload"]);
+  const VALID_RESTART_MODES = new Set(["persist", "always_locked", "always_unlocked"]);
+  const VALID_POLICY_MODES = new Set(["allow_all", "block_non_local", "whitelist", "blacklist"]);
+  const PRESET_AUTO_LOCK_MINUTES = new Set([0, 5, 15, 30, 60]);
 
-  let statusState = {
-    is_locked: false,
-    has_password: false,
-    authenticated: false,
-    csrf_token: "",
-    settings: { restart_mode: "persist", auto_lock_minutes: 0 },
-  };
-
-  let antiTamperObserver = null;
-  let isNavigatingToLock = false;
+  const STATUS_POLL_IDLE_MS = 3500;
+  const STATUS_POLL_LOCKED_MS = 3000;
+  const AUTO_LOCK_CHECK_MS = 15000;
 
   // ---------------------------------------------------------------------------
-  // Multi-Tab Synchronization via BroadcastChannel
+  // State
+  // ---------------------------------------------------------------------------
+  let statusState = {
+    locked: false,
+    configured: false,
+    authenticated: false,
+    restart_mode: "persist",
+    lock_mode: "in_place",
+    auto_lock_minutes: 0,
+    queue_running: 0,
+    queue_pending: 0,
+    client_is_local: true,
+    csrf_token: "",
+    network_policy: {
+      mode: "allow_all",
+      whitelist: [],
+      blacklist: [],
+      allow_remote_password_bypass: false,
+    },
+    network_exposure: {
+      listen_address: "127.0.0.1",
+      port: 8188,
+      is_exposed: false,
+      local_ips: [],
+      summary: "",
+    },
+  };
+
+  let settingsRegistered = false;
+  let isVeilActive = false;
+  let isUnlockingVeil = false;
+  let isNavigatingToLock = false;
+  let stoppedGraphForVeil = false;
+  let previousActiveElement = null;
+  let veilElement = null;
+  let veilFadeTimer = null;
+  let antiTamperObserver = null;
+  let frozenSiblings = new Map();
+  let statusPollTimer = null;
+  let statusPollInFlight = false;
+  let pendingLockAbortTimer = null;
+  let retryCountdownTimer = null;
+  let retryUntilMs = 0;
+  let lastActivityMs = Date.now();
+  let autoLockTimer = null;
+  let topbarGroupEl = null;
+  let lockBtnEl = null;
+  let settingsBtnEl = null;
+  let settingsDotEl = null;
+  let modalKeyHandler = null;
+  let activeModalTab = "lock";
+
+  // ---------------------------------------------------------------------------
+  // Safe DOM Helpers (Zero innerHTML)
+  // ---------------------------------------------------------------------------
+  function el(tag, attrs = null, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [key, value] of Object.entries(attrs)) {
+        if (value === undefined || value === null || value === false) continue;
+        if (key === "className") {
+          node.className = String(value);
+        } else if (key === "text") {
+          node.textContent = String(value);
+        } else if (key === "dataset" && typeof value === "object") {
+          for (const [dk, dv] of Object.entries(value)) {
+            if (dv !== undefined && dv !== null) {
+              node.dataset[dk] = String(dv);
+            }
+          }
+        } else if (key.startsWith("on") && typeof value === "function") {
+          node.addEventListener(key.slice(2).toLowerCase(), value);
+        } else if (key === "checked" || key === "disabled" || key === "required" || key === "selected") {
+          node[key] = Boolean(value);
+        } else if (key === "value") {
+          node.value = String(value);
+        } else {
+          node.setAttribute(key, value === true ? "" : String(value));
+        }
+      }
+    }
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      if (Array.isArray(child)) {
+        for (const nested of child) {
+          if (nested === null || nested === undefined || nested === false) continue;
+          node.appendChild(typeof nested === "string" ? document.createTextNode(nested) : nested);
+        }
+      } else {
+        node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+      }
+    }
+    return node;
+  }
+
+  function svgEl(tag, attrs = {}, ...children) {
+    const ns = "http://www.w3.org/2000/svg";
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v !== undefined && v !== null) {
+        node.setAttribute(k, String(v));
+      }
+    }
+    for (const child of children) {
+      if (child) node.appendChild(child);
+    }
+    return node;
+  }
+
+  function createLockIcon(size = 28) {
+    return svgEl(
+      "svg",
+      {
+        width: size,
+        height: size,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.9",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "aria-hidden": "true",
+      },
+      svgEl("rect", { x: "3", y: "11", width: "18", height: "11", rx: "2.5", ry: "2.5" }),
+      svgEl("path", { d: "M7 11V7a5 5 0 0 1 10 0v4" })
+    );
+  }
+
+  function createShieldIcon(size = 16) {
+    return svgEl(
+      "svg",
+      {
+        width: size,
+        height: size,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "2",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "aria-hidden": "true",
+      },
+      svgEl("path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" })
+    );
+  }
+
+  function createEyeIcon(visible = false) {
+    if (visible) {
+      return svgEl(
+        "svg",
+        {
+          width: 16,
+          height: 16,
+          viewBox: "0 0 24 24",
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": "2",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          "aria-hidden": "true",
+        },
+        svgEl("path", { d: "M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" }),
+        svgEl("path", { d: "M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" }),
+        svgEl("path", { d: "M14.12 14.12a3 3 0 1 1-4.24-4.24" }),
+        svgEl("line", { x1: "1", y1: "1", x2: "23", y2: "23" })
+      );
+    }
+    return svgEl(
+      "svg",
+      {
+        width: 16,
+        height: 16,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "2",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "aria-hidden": "true",
+      },
+      svgEl("path", { d: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" }),
+      svgEl("circle", { cx: "12", cy: "12", r: "3" })
+    );
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function createPasswordField(options) {
+    const {
+      id,
+      placeholder = "",
+      autocomplete = "current-password",
+      required = false,
+      darkVeil = false,
+      onEnter = null,
+    } = options;
+
+    const input = el("input", {
+      type: "password",
+      id,
+      className: darkVeil ? "cvl-veil-input" : "cvl-input",
+      placeholder,
+      autocomplete,
+      required,
+    });
+    if (typeof onEnter === "function") {
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          onEnter();
+        }
+      });
+    }
+
+    let revealed = false;
+    const toggleBtn = el(
+      "button",
+      {
+        type: "button",
+        className: darkVeil ? "cvl-pw-toggle cvl-pw-toggle-veil" : "cvl-pw-toggle",
+        "aria-label": "Show password",
+        title: "Show password",
+        onClick: () => {
+          revealed = !revealed;
+          input.type = revealed ? "text" : "password";
+          toggleBtn.setAttribute("aria-label", revealed ? "Hide password" : "Show password");
+          toggleBtn.title = revealed ? "Hide password" : "Show password";
+          clearChildren(toggleBtn);
+          toggleBtn.appendChild(createEyeIcon(revealed));
+          input.focus();
+        },
+      },
+      createEyeIcon(false)
+    );
+
+    const wrap = el("div", { className: "cvl-pw-wrap" }, input, toggleBtn);
+    return { wrap, input, toggleBtn };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Status Normalization & API Helpers
+  // ---------------------------------------------------------------------------
+  function buildHeaders(includeJson = false) {
+    const headers = {};
+    if (includeJson) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (statusState.csrf_token) {
+      headers[CSRF_HEADER] = statusState.csrf_token;
+    }
+    return headers;
+  }
+
+  function normalizeStatus(raw) {
+    if (!raw || typeof raw !== "object") return statusState;
+    const settings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
+    const policy = raw.network_policy && typeof raw.network_policy === "object" ? raw.network_policy : {};
+    const exposure = raw.network_exposure && typeof raw.network_exposure === "object" ? raw.network_exposure : {};
+
+    const locked = typeof raw.locked === "boolean" ? raw.locked : Boolean(raw.is_locked);
+    const configured = typeof raw.configured === "boolean" ? raw.configured : Boolean(raw.has_password);
+    const restartModeRaw = raw.restart_mode ?? settings.restart_mode ?? statusState.restart_mode;
+    const lockModeRaw = raw.lock_mode ?? settings.lock_mode ?? statusState.lock_mode;
+    const autoLockRaw = raw.auto_lock_minutes ?? settings.auto_lock_minutes ?? statusState.auto_lock_minutes;
+    const queueRunning = Number.isFinite(Number(raw.queue_running))
+      ? Math.max(0, Math.floor(Number(raw.queue_running)))
+      : raw.is_generating
+      ? 1
+      : 0;
+    const queuePending = Number.isFinite(Number(raw.queue_pending))
+      ? Math.max(0, Math.floor(Number(raw.queue_pending)))
+      : Number.isFinite(Number(raw.queue_remaining))
+      ? Math.max(0, Math.floor(Number(raw.queue_remaining)))
+      : 0;
+
+    return {
+      locked,
+      configured,
+      authenticated: Boolean(raw.authenticated),
+      restart_mode: VALID_RESTART_MODES.has(restartModeRaw) ? restartModeRaw : "persist",
+      lock_mode: VALID_LOCK_MODES.has(lockModeRaw) ? lockModeRaw : "in_place",
+      auto_lock_minutes: Number.isFinite(Number(autoLockRaw))
+        ? Math.max(0, Math.min(1440, Math.floor(Number(autoLockRaw))))
+        : 0,
+      queue_running: queueRunning,
+      queue_pending: queuePending,
+      client_is_local: typeof raw.client_is_local === "boolean" ? raw.client_is_local : true,
+      csrf_token: typeof raw.csrf_token === "string" ? raw.csrf_token : statusState.csrf_token || "",
+      network_policy: {
+        mode: VALID_POLICY_MODES.has(policy.mode) ? policy.mode : "allow_all",
+        whitelist: Array.isArray(policy.whitelist) ? policy.whitelist.map(String) : [],
+        blacklist: Array.isArray(policy.blacklist) ? policy.blacklist.map(String) : [],
+        allow_remote_password_bypass: Boolean(policy.allow_remote_password_bypass),
+      },
+      network_exposure: {
+        listen_address: typeof exposure.listen_address === "string" ? exposure.listen_address : "127.0.0.1",
+        port: Number.isFinite(Number(exposure.port)) ? Number(exposure.port) : 8188,
+        is_exposed: Boolean(exposure.is_exposed),
+        local_ips: Array.isArray(exposure.local_ips) ? exposure.local_ips.map(String) : [],
+        summary: typeof exposure.summary === "string" ? exposure.summary : "",
+      },
+    };
+  }
+
+  function formatQueueStatus() {
+    const running = statusState.queue_running || 0;
+    const pending = statusState.queue_pending || 0;
+    if (running === 0 && pending === 0) {
+      return { active: false, text: "Idle" };
+    }
+    return {
+      active: true,
+      text: `Generating: ${running} \u2022 Queued: ${pending}`,
+    };
+  }
+
+  function formatTimestamp(ts) {
+    if (ts === null || ts === undefined || ts === "") return "";
+    const num = Number(ts);
+    let date = null;
+    if (Number.isFinite(num)) {
+      date = new Date(num > 1e12 ? num : num * 1000);
+    } else {
+      const parsed = Date.parse(String(ts));
+      if (!Number.isNaN(parsed)) date = new Date(parsed);
+    }
+    if (!date || Number.isNaN(date.getTime())) return String(ts);
+    try {
+      return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    } catch (_) {
+      return date.toISOString().slice(11, 19);
+    }
+  }
+
+  async function readJsonSafe(res) {
+    try {
+      return await res.json();
+    } catch (_) {
+      return {};
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multi-Tab Synchronization
   // ---------------------------------------------------------------------------
   const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("comfy_lock_channel") : null;
   if (bc) {
     bc.onmessage = (ev) => {
-      if (ev?.data?.type === "LOCKED") {
-        performDocumentLockout();
-      } else if (ev?.data?.type === "UNLOCKED") {
+      const data = ev?.data;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "LOCKED") {
+        statusState.locked = true;
+        statusState.authenticated = false;
+        const mode = VALID_LOCK_MODES.has(data.lock_mode) ? data.lock_mode : statusState.lock_mode;
+        if (mode === "hard_unload") {
+          hardUnloadRedirect();
+        } else {
+          showLockVeil();
+        }
+        scheduleStatusPoll();
+      } else if (data.type === "UNLOCKED") {
+        statusState.locked = false;
+        statusState.authenticated = true;
+        hideLockVeil({ fade: true });
+        updateTopbarUI();
+        scheduleStatusPoll();
         fetchStatus();
       }
     };
   }
 
   // ---------------------------------------------------------------------------
-  // Zero Data Loss: Safe Workflow Autosave
+  // Workflow Autosave & Hard Unload Fallback
   // ---------------------------------------------------------------------------
   function saveCurrentWorkflow() {
     try {
@@ -64,574 +433,2112 @@ import { app } from "../../../scripts/app.js";
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Canvas / LiteGraph DOM Neutralization
-  // ---------------------------------------------------------------------------
-  function hideCanvasElements() {
-    try {
-      const activeApp = comfyApp || window.app || app;
-      activeApp?.graph?.stop?.();
-    } catch (_) {}
-
-    const canvas = document.getElementById("graph-canvas");
-    if (canvas) {
-      canvas.style.setProperty("display", "none", "important");
-    }
-    const litegraphs = document.querySelectorAll(".litegraph, #litegraph, canvas");
-    litegraphs.forEach((el) => {
-      el.style.setProperty("display", "none", "important");
-    });
-  }
-
-  // ---------------------------------------------------------------------------
-  // Document-Level Lockout (True DOM & Memory Neutralization)
-  // ---------------------------------------------------------------------------
-  function performDocumentLockout() {
+  function hardUnloadRedirect() {
     if (isNavigatingToLock) return;
     isNavigatingToLock = true;
-
-    // 1. Preserve unsaved graph in localStorage (NEVER clear it)
+    disconnectAntiTamperGuard();
     saveCurrentWorkflow();
-
-    // 2. Hide canvas immediately to prevent brief display
-    hideCanvasElements();
-
-    // 3. Navigate away to destroy canvas, DOM nodes, and V8 heap
-    window.location.replace("/comfy-lock");
+    window.location.href = "/comfy-lock";
   }
 
   // ---------------------------------------------------------------------------
-  // Anti-Tamper DevTools Guard for Fallback Veil
+  // Anti-Tamper Guard (active ONLY while in-place veil is locked)
   // ---------------------------------------------------------------------------
-  function attachAntiTamperGuard(veilEl) {
+  function disconnectAntiTamperGuard() {
     if (antiTamperObserver) {
       antiTamperObserver.disconnect();
+      antiTamperObserver = null;
     }
+  }
+
+  function isVeilTampered(targetVeil) {
+    if (!targetVeil || !targetVeil.isConnected || targetVeil.parentNode !== document.body) {
+      return true;
+    }
+    if (targetVeil.hidden || targetVeil.hasAttribute("hidden") || targetVeil.inert) {
+      return true;
+    }
+    if (typeof window.getComputedStyle === "function") {
+      const style = window.getComputedStyle(targetVeil);
+      if (style) {
+        if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") {
+          return true;
+        }
+        const opacity = parseFloat(style.opacity || "1");
+        if (Number.isFinite(opacity) && opacity < 0.9) {
+          return true;
+        }
+      }
+    }
+    if (targetVeil.style) {
+      if (targetVeil.style.display === "none" || targetVeil.style.visibility === "hidden") {
+        return true;
+      }
+      if (targetVeil.style.opacity !== "" && parseFloat(targetVeil.style.opacity) < 0.9) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function attachAntiTamperGuard(targetVeil) {
+    disconnectAntiTamperGuard();
+    if (typeof MutationObserver === "undefined") return;
 
     antiTamperObserver = new MutationObserver((mutations) => {
+      if (!isVeilActive || isUnlockingVeil || isNavigatingToLock) return;
+
       for (const mutation of mutations) {
-        // If veil was removed from DOM
-        for (const removed of mutation.removedNodes) {
-          if (removed === veilEl || (removed.nodeType === 1 && removed.contains?.(veilEl))) {
-            performDocumentLockout();
+        if (mutation.type === "childList" && mutation.target === document.body) {
+          if (!targetVeil.isConnected || targetVeil.parentNode !== document.body) {
+            hardUnloadRedirect();
             return;
           }
-        }
-        // If veil style/class was altered (e.g. display: none, opacity: 0 in DevTools)
-        if (mutation.type === "attributes" && mutation.target === veilEl) {
-          const style = window.getComputedStyle(veilEl);
-          if (
-            style.display === "none" ||
-            style.visibility === "hidden" ||
-            parseFloat(style.opacity || "1") < 0.1
-          ) {
-            performDocumentLockout();
+          for (const removed of mutation.removedNodes) {
+            if (removed === targetVeil) {
+              hardUnloadRedirect();
+              return;
+            }
+          }
+        } else if (mutation.type === "attributes" && mutation.target === targetVeil) {
+          if (isVeilTampered(targetVeil)) {
+            hardUnloadRedirect();
+            return;
+          }
+        } else if (mutation.type === "attributes" && frozenSiblings.has(mutation.target)) {
+          const sibling = mutation.target;
+          if (!sibling.inert && !sibling.hasAttribute("inert")) {
+            hardUnloadRedirect();
+            return;
+          }
+          if (sibling.style?.visibility !== "hidden") {
+            hardUnloadRedirect();
             return;
           }
         }
       }
     });
 
-    antiTamperObserver.observe(document.body, { childList: true, subtree: true });
-    antiTamperObserver.observe(veilEl, { attributes: true, attributeFilter: ["style", "class", "hidden"] });
+    antiTamperObserver.observe(document.body, { childList: true });
+    antiTamperObserver.observe(targetVeil, {
+      attributes: true,
+      attributeFilter: ["style", "class", "hidden", "inert"],
+    });
+    for (const sibling of frozenSiblings.keys()) {
+      antiTamperObserver.observe(sibling, {
+        attributes: true,
+        attributeFilter: ["inert", "style", "aria-hidden"],
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------
-  // Styles Injection
+  // Top-Level Sibling Freezing (preserves exact DOM/Vue/LiteGraph state)
+  // ---------------------------------------------------------------------------
+  function freezeBodySiblings(activeVeil) {
+    for (const child of Array.from(document.body.children || [])) {
+      if (child === activeVeil || frozenSiblings.has(child)) continue;
+      if (NON_RENDER_TAGS.has(child.tagName)) continue;
+
+      frozenSiblings.set(child, {
+        hadInertAttr: child.hasAttribute("inert"),
+        inertProp: Boolean(child.inert),
+        visibilityValue: child.style ? child.style.getPropertyValue("visibility") : "",
+        visibilityPriority: child.style ? child.style.getPropertyPriority("visibility") : "",
+        hadAriaHidden: child.hasAttribute("aria-hidden"),
+        ariaHiddenValue: child.getAttribute("aria-hidden"),
+      });
+
+      child.inert = true;
+      child.setAttribute("inert", "");
+      child.setAttribute("aria-hidden", "true");
+      if (child.style && typeof child.style.setProperty === "function") {
+        child.style.setProperty("visibility", "hidden", "important");
+      }
+    }
+  }
+
+  function restoreBodySiblings() {
+    for (const [child, snap] of frozenSiblings.entries()) {
+      try {
+        child.inert = snap.inertProp;
+        if (!snap.hadInertAttr && typeof child.removeAttribute === "function") {
+          child.removeAttribute("inert");
+        }
+        if (snap.hadAriaHidden) {
+          child.setAttribute("aria-hidden", snap.ariaHiddenValue ?? "");
+        } else {
+          child.removeAttribute("aria-hidden");
+        }
+        if (child.style) {
+          if (snap.visibilityValue) {
+            child.style.setProperty("visibility", snap.visibilityValue, snap.visibilityPriority || "");
+          } else {
+            child.style.removeProperty("visibility");
+          }
+        }
+      } catch (_) {}
+    }
+    frozenSiblings.clear();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Global Key Trap while Veil is Active
+  // ---------------------------------------------------------------------------
+  function veilKeyGuard(e) {
+    if (!isVeilActive || isUnlockingVeil) return;
+    if (veilElement && veilElement.contains(e.target)) {
+      // Allow normal typing/Enter/Tab inside the veil card, stop propagation to ComfyUI
+      e.stopPropagation();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Styles Injection (ComfyUI 1.61+ semantic Dark/Light variables)
   // ---------------------------------------------------------------------------
   function ensureStyles() {
-    if (document.getElementById("comfy-lock-styles")) return;
+    if (document.getElementById(STYLE_ID)) return;
     const style = document.createElement("style");
-    style.id = "comfy-lock-styles";
+    style.id = STYLE_ID;
     style.textContent = `
+      :root {
+        --cvl-card: var(--card, var(--comfy-menu-bg, #181b22));
+        --cvl-bg: var(--background, var(--bg-color, #111319));
+        --cvl-secondary: var(--secondary, var(--comfy-input-bg, #232734));
+        --cvl-fg: var(--foreground, var(--input-text, #f3f4f6));
+        --cvl-muted: var(--muted-foreground, var(--descrip-text, #9ca3af));
+        --cvl-border: var(--border, var(--border-color, rgba(148, 163, 184, 0.24)));
+        --cvl-ring: var(--ring, var(--p-primary-color, #6366f1));
+        --cvl-destructive: var(--destructive, var(--error-text, #ef4444));
+        --cvl-success: var(--success, #10b981);
+        --cvl-warning: #f59e0b;
+      }
+
+      /* Topbar controls */
       .cvl-topbar-group {
         display: inline-flex;
         align-items: center;
         gap: 4px;
         margin: 0 4px;
         vertical-align: middle;
+        flex-shrink: 0;
       }
       .cvl-btn {
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.15);
-        color: #e5e7eb;
+        background: var(--cvl-secondary);
+        border: 1px solid var(--cvl-border);
+        color: var(--cvl-fg);
         padding: 4px 10px;
         border-radius: 6px;
-        font-size: 13px;
+        font-size: 12.5px;
         font-weight: 500;
+        line-height: 1;
         cursor: pointer;
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         gap: 6px;
-        transition: background 0.15s, border-color 0.15s, transform 0.1s;
         height: 28px;
         box-sizing: border-box;
+        position: relative;
+        white-space: nowrap;
+        transition: filter 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
       }
       .cvl-btn:hover {
-        background: rgba(255, 255, 255, 0.16);
-        border-color: rgba(255, 255, 255, 0.3);
+        border-color: var(--cvl-ring);
+        filter: brightness(1.08);
+      }
+      .cvl-btn:focus-visible {
+        outline: 2px solid var(--cvl-ring);
+        outline-offset: 1px;
       }
       .cvl-btn:active {
         transform: translateY(1px);
       }
       .cvl-btn-icon {
-        padding: 4px 8px;
+        padding: 0;
+        width: 28px;
+        height: 28px;
+      }
+      .cvl-status-dot {
+        position: absolute;
+        top: 3px;
+        right: 3px;
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        border: 1px solid var(--cvl-card);
+        display: none;
+        pointer-events: none;
+      }
+      .cvl-status-dot.is-warning {
+        display: block;
+        background: var(--cvl-warning);
+      }
+      .cvl-status-dot.is-active {
+        display: block;
+        background: var(--cvl-success);
+      }
+      .cvl-floating-pill {
+        position: fixed;
+        top: 10px;
+        right: 14px;
+        z-index: 9999;
+        background: var(--cvl-card);
+        padding: 4px 6px;
+        border-radius: 10px;
+        border: 1px solid var(--cvl-border);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
       }
 
-      /* Fallback in-place veil */
-      #comfy-lock-veil {
+      /* Fullscreen Zero-Reload In-Place Lock Veil */
+      #${VEIL_ID} {
         position: fixed;
         inset: 0;
-        z-index: 999999;
-        background: rgba(9, 11, 16, 0.96);
-        backdrop-filter: blur(18px);
-        -webkit-backdrop-filter: blur(18px);
+        z-index: 2147483647;
+        background:
+          radial-gradient(circle at 18% 20%, rgba(99, 102, 241, 0.14) 0%, transparent 45%),
+          radial-gradient(circle at 82% 80%, rgba(16, 185, 129, 0.08) 0%, transparent 45%),
+          rgba(9, 11, 16, 0.99);
+        backdrop-filter: blur(22px);
+        -webkit-backdrop-filter: blur(22px);
         display: flex;
         align-items: center;
         justify-content: center;
+        padding: 20px;
+        opacity: 1;
+        transition: opacity 0.15s ease;
         user-select: none;
+        color: #f3f4f6;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      }
+      #${VEIL_ID}.cvl-veil-grid::before {
+        content: "";
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        background-image:
+          linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+        background-size: 36px 36px;
+      }
+      #${VEIL_ID}.cvl-veil-fading {
+        opacity: 0;
+        pointer-events: none;
       }
       .cvl-veil-card {
+        position: relative;
+        z-index: 1;
         width: 100%;
-        max-width: 400px;
-        background: rgba(18, 22, 32, 0.9);
+        max-width: 420px;
+        background: rgba(18, 22, 32, 0.92);
         border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 16px;
-        padding: 36px 30px;
+        border-radius: 20px;
+        padding: 36px 30px 28px;
         text-align: center;
-        box-shadow: 0 24px 50px rgba(0, 0, 0, 0.7);
-        color: #f3f4f6;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        box-shadow: 0 25px 55px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      }
+      @keyframes cvlShake {
+        0%, 100% { transform: translateX(0); }
+        20% { transform: translateX(-8px); }
+        40% { transform: translateX(8px); }
+        60% { transform: translateX(-5px); }
+        80% { transform: translateX(5px); }
+      }
+      .cvl-shake {
+        animation: cvlShake 0.35s ease;
+      }
+      .cvl-icon-ring {
+        width: 62px;
+        height: 62px;
+        margin: 0 auto 18px;
+        border-radius: 18px;
+        background: linear-gradient(135deg, rgba(99, 102, 241, 0.22), rgba(79, 70, 229, 0.08));
+        border: 1px solid rgba(99, 102, 241, 0.45);
+        box-shadow: 0 0 22px rgba(99, 102, 241, 0.28);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #a5b4fc;
       }
       .cvl-veil-card h2 {
         font-size: 21px;
-        margin: 14px 0 6px;
         font-weight: 600;
+        margin: 0 0 6px;
+        color: #f9fafb;
       }
-      .cvl-veil-card p {
+      .cvl-veil-subtitle {
         font-size: 13px;
         color: #9ca3af;
-        margin-bottom: 22px;
+        margin: 0 0 16px;
         line-height: 1.45;
       }
-      .cvl-input {
+      .cvl-queue-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 500;
+        margin-bottom: 20px;
+        background: rgba(148, 163, 184, 0.12);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        color: #cbd5e1;
+      }
+      .cvl-queue-badge.is-active {
+        background: rgba(16, 185, 129, 0.14);
+        border-color: rgba(16, 185, 129, 0.35);
+        color: #6ee7b7;
+      }
+      .cvl-queue-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: #94a3b8;
+      }
+      .cvl-queue-badge.is-active .cvl-queue-dot {
+        background: #10b981;
+        box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.6);
+        animation: cvlPulse 1.8s infinite;
+      }
+      @keyframes cvlPulse {
+        0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
+        70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+      }
+      .cvl-pw-wrap {
+        position: relative;
+        width: 100%;
+      }
+      .cvl-veil-input {
         width: 100%;
         box-sizing: border-box;
-        padding: 10px 14px;
-        background: rgba(0, 0, 0, 0.4);
-        border: 1px solid rgba(255, 255, 255, 0.15);
-        border-radius: 8px;
-        color: #fff;
+        padding: 11px 40px 11px 14px;
+        background: rgba(0, 0, 0, 0.42);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 9px;
+        color: #ffffff;
         font-size: 14px;
         outline: none;
-        margin-bottom: 14px;
-        transition: border-color 0.15s;
+        transition: border-color 0.15s ease, box-shadow 0.15s ease;
       }
-      .cvl-input:focus {
-        border-color: #6366f1;
+      .cvl-veil-input:focus {
+        border-color: #818cf8;
+        box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.25);
       }
-      .cvl-submit-btn {
+      .cvl-pw-toggle {
+        position: absolute;
+        top: 50%;
+        right: 6px;
+        transform: translateY(-50%);
+        background: transparent;
+        border: none;
+        color: var(--cvl-muted);
+        width: 28px;
+        height: 28px;
+        border-radius: 6px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        padding: 0;
+      }
+      .cvl-pw-toggle:hover {
+        color: var(--cvl-fg);
+      }
+      .cvl-pw-toggle-veil {
+        color: #9ca3af;
+      }
+      .cvl-pw-toggle-veil:hover {
+        color: #f3f4f6;
+      }
+      .cvl-veil-submit {
         width: 100%;
+        margin-top: 12px;
         padding: 11px 14px;
         background: linear-gradient(135deg, #6366f1, #4f46e5);
         border: none;
-        border-radius: 8px;
-        color: #fff;
+        border-radius: 9px;
+        color: #ffffff;
         font-size: 14px;
         font-weight: 600;
         cursor: pointer;
-        transition: opacity 0.15s, box-shadow 0.15s;
-        box-shadow: 0 4px 12px rgba(99, 102, 241, 0.35);
+        box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+        transition: opacity 0.15s ease, box-shadow 0.15s ease;
       }
-      .cvl-submit-btn:hover:not(:disabled) {
-        box-shadow: 0 6px 18px rgba(99, 102, 241, 0.5);
+      .cvl-veil-submit:hover:not(:disabled) {
+        box-shadow: 0 6px 20px rgba(99, 102, 241, 0.5);
       }
-      .cvl-submit-btn:disabled {
-        opacity: 0.6;
+      .cvl-veil-submit:disabled {
+        opacity: 0.55;
         cursor: not-allowed;
       }
-      .cvl-error-text {
+      .cvl-veil-error {
         font-size: 12.5px;
-        color: #ef4444;
+        color: #f87171;
         margin-top: 10px;
         min-height: 18px;
+        line-height: 1.4;
+      }
+      .cvl-veil-footer {
+        margin-top: 18px;
+        padding-top: 14px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        font-size: 11px;
+        color: #94a3b8;
+        line-height: 1.45;
+      }
+      .cvl-veil-footer code {
+        background: rgba(255, 255, 255, 0.08);
+        padding: 1px 4px;
+        border-radius: 4px;
+        color: #e2e8f0;
       }
 
-      /* Modal Dialog */
+      /* Two-Tab Settings & LAN Modal (native ComfyUI Dark/Light theme) */
       .cvl-modal-backdrop {
         position: fixed;
         inset: 0;
-        z-index: 99999;
-        background: rgba(0, 0, 0, 0.7);
-        backdrop-filter: blur(8px);
-        -webkit-backdrop-filter: blur(8px);
+        z-index: 100000;
+        background: rgba(0, 0, 0, 0.55);
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
         display: flex;
         align-items: center;
         justify-content: center;
+        padding: 16px;
+        box-sizing: border-box;
       }
       .cvl-modal-box {
         width: 100%;
-        max-width: 450px;
-        background: rgba(18, 22, 32, 0.95);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 16px;
-        padding: 28px 24px;
-        color: #f3f4f6;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        box-shadow: 0 24px 48px rgba(0, 0, 0, 0.65);
+        max-width: 560px;
+        max-height: calc(100vh - 36px);
+        display: flex;
+        flex-direction: column;
+        background: var(--cvl-card);
+        color: var(--cvl-fg);
+        border: 1px solid var(--cvl-border);
+        border-radius: 14px;
+        box-shadow: 0 22px 50px rgba(0, 0, 0, 0.45);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        overflow: hidden;
       }
       .cvl-modal-header {
         display: flex;
-        justify-content: space-between;
         align-items: center;
-        margin-bottom: 18px;
+        justify-content: space-between;
+        padding: 16px 20px 12px;
+        border-bottom: 1px solid var(--cvl-border);
+        flex-shrink: 0;
       }
-      .cvl-modal-header h3 {
-        font-size: 18px;
+      .cvl-modal-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 16px;
         font-weight: 600;
         margin: 0;
+        color: var(--cvl-fg);
       }
       .cvl-modal-close {
-        background: none;
-        border: none;
-        color: #9ca3af;
-        font-size: 22px;
-        cursor: pointer;
+        background: transparent;
+        border: 1px solid transparent;
+        color: var(--cvl-muted);
+        font-size: 20px;
         line-height: 1;
+        width: 30px;
+        height: 30px;
+        border-radius: 6px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
       }
       .cvl-modal-close:hover {
-        color: #fff;
+        color: var(--cvl-fg);
+        background: var(--cvl-secondary);
+      }
+      .cvl-tabs {
+        display: flex;
+        gap: 4px;
+        padding: 8px 20px 0;
+        border-bottom: 1px solid var(--cvl-border);
+        background: var(--cvl-bg);
+        flex-shrink: 0;
+      }
+      .cvl-tab-btn {
+        background: transparent;
+        border: none;
+        border-bottom: 2px solid transparent;
+        color: var(--cvl-muted);
+        font-size: 13px;
+        font-weight: 500;
+        padding: 9px 14px;
+        cursor: pointer;
+        transition: color 0.15s ease, border-color 0.15s ease;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .cvl-tab-btn:hover {
+        color: var(--cvl-fg);
+      }
+      .cvl-tab-btn.is-active {
+        color: var(--cvl-fg);
+        border-bottom-color: var(--cvl-ring);
+        font-weight: 600;
+      }
+      .cvl-modal-body {
+        padding: 18px 20px 20px;
+        overflow-y: auto;
+        flex: 1;
+        min-height: 0;
+      }
+      .cvl-section-title {
+        font-size: 12px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--cvl-muted);
+        margin: 14px 0 8px;
+      }
+      .cvl-section-title:first-child {
+        margin-top: 0;
       }
       .cvl-form-row {
-        margin-bottom: 14px;
-        text-align: left;
+        margin-bottom: 12px;
       }
       .cvl-form-row label {
         display: block;
-        font-size: 12px;
-        color: #9ca3af;
-        margin-bottom: 5px;
+        font-size: 12.5px;
         font-weight: 500;
+        color: var(--cvl-fg);
+        margin-bottom: 5px;
+      }
+      .cvl-helper {
+        font-size: 11.5px;
+        color: var(--cvl-muted);
+        line-height: 1.45;
+        margin-top: 4px;
+      }
+      .cvl-input,
+      .cvl-select,
+      .cvl-textarea {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 11px;
+        background: var(--cvl-secondary);
+        border: 1px solid var(--cvl-border);
+        border-radius: 7px;
+        color: var(--cvl-fg);
+        font-size: 13px;
+        outline: none;
+        font-family: inherit;
+        transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      }
+      .cvl-pw-wrap .cvl-input {
+        padding-right: 38px;
+      }
+      .cvl-input:focus,
+      .cvl-select:focus,
+      .cvl-textarea:focus {
+        border-color: var(--cvl-ring);
+        box-shadow: 0 0 0 2px color-mix(in srgb, var(--cvl-ring) 25%, transparent);
+      }
+      .cvl-select option {
+        background: var(--cvl-card);
+        color: var(--cvl-fg);
+      }
+      .cvl-textarea {
+        min-height: 76px;
+        resize: vertical;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12.5px;
+      }
+      .cvl-custom-minutes-row {
+        margin-top: 8px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .cvl-custom-minutes-row input {
+        max-width: 120px;
+      }
+      .cvl-checkbox-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 9px;
+        padding: 10px 12px;
+        border: 1px solid var(--cvl-border);
+        border-radius: 8px;
+        background: var(--cvl-bg);
+        margin-bottom: 12px;
+        cursor: pointer;
+      }
+      .cvl-checkbox-row input[type="checkbox"] {
+        margin-top: 2px;
+        accent-color: var(--cvl-ring);
+        cursor: pointer;
+      }
+      .cvl-checkbox-text strong {
+        display: block;
+        font-size: 12.5px;
+        color: var(--cvl-fg);
+      }
+      .cvl-checkbox-text span {
+        display: block;
+        font-size: 11.5px;
+        color: var(--cvl-muted);
+        margin-top: 2px;
+        line-height: 1.4;
+      }
+      .cvl-banner {
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-size: 12.5px;
+        line-height: 1.45;
+        margin-bottom: 14px;
+        border: 1px solid var(--cvl-border);
+        background: var(--cvl-bg);
+        color: var(--cvl-fg);
+      }
+      .cvl-banner-warning {
+        border-color: color-mix(in srgb, var(--cvl-warning) 55%, transparent);
+        background: color-mix(in srgb, var(--cvl-warning) 12%, var(--cvl-bg));
+      }
+      .cvl-banner-success {
+        border-color: color-mix(in srgb, var(--cvl-success) 55%, transparent);
+        background: color-mix(in srgb, var(--cvl-success) 12%, var(--cvl-bg));
+      }
+      .cvl-banner-info {
+        border-color: color-mix(in srgb, var(--cvl-ring) 45%, transparent);
+        background: color-mix(in srgb, var(--cvl-ring) 10%, var(--cvl-bg));
+      }
+      .cvl-banner-title {
+        font-weight: 600;
+        margin-bottom: 2px;
+      }
+      .cvl-ip-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .cvl-ip-pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11.5px;
+        padding: 2px 7px;
+        border-radius: 5px;
+        background: var(--cvl-secondary);
+        border: 1px solid var(--cvl-border);
+        color: var(--cvl-fg);
+      }
+      .cvl-chip-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 8px;
+      }
+      .cvl-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: 6px;
+        background: var(--cvl-secondary);
+        border: 1px solid var(--cvl-border);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        color: var(--cvl-fg);
+      }
+      .cvl-chip-remove {
+        background: transparent;
+        border: none;
+        color: var(--cvl-muted);
+        cursor: pointer;
+        font-size: 14px;
+        line-height: 1;
+        padding: 0 2px;
+      }
+      .cvl-chip-remove:hover {
+        color: var(--cvl-destructive);
+      }
+      .cvl-ip-add-row {
+        display: flex;
+        gap: 6px;
+      }
+      .cvl-btn-primary {
+        width: 100%;
+        margin-top: 10px;
+        padding: 9px 14px;
+        border: none;
+        border-radius: 8px;
+        background: var(--cvl-ring);
+        color: #ffffff;
+        font-size: 13.5px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: filter 0.15s ease, opacity 0.15s ease;
+      }
+      .cvl-btn-primary:hover:not(:disabled) {
+        filter: brightness(1.08);
+      }
+      .cvl-btn-primary:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .cvl-btn-sm {
+        padding: 5px 10px;
+        font-size: 12px;
+        height: auto;
+      }
+      .cvl-msg {
+        font-size: 12.5px;
+        margin-top: 8px;
+        min-height: 18px;
+        line-height: 1.4;
+      }
+      .cvl-msg.is-error {
+        color: var(--cvl-destructive);
+      }
+      .cvl-msg.is-success {
+        color: var(--cvl-success);
+      }
+      .cvl-log-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin: 14px 0 6px;
+      }
+      .cvl-log-list {
+        border: 1px solid var(--cvl-border);
+        border-radius: 8px;
+        background: var(--cvl-bg);
+        max-height: 180px;
+        overflow-y: auto;
+      }
+      .cvl-log-empty {
+        padding: 12px;
+        font-size: 12px;
+        color: var(--cvl-muted);
+        text-align: center;
+      }
+      .cvl-log-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--cvl-border);
+        font-size: 12px;
+      }
+      .cvl-log-row:last-child {
+        border-bottom: none;
+      }
+      .cvl-log-meta {
+        min-width: 0;
+        flex: 1;
+      }
+      .cvl-log-top {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .cvl-log-ip {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-weight: 600;
+        color: var(--cvl-fg);
+      }
+      .cvl-log-sub {
+        font-size: 11px;
+        color: var(--cvl-muted);
+        margin-top: 2px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .cvl-footer-note {
+        margin-top: 16px;
+        padding-top: 12px;
+        border-top: 1px solid var(--cvl-border);
+        font-size: 11.5px;
+        color: var(--cvl-muted);
+        line-height: 1.45;
+      }
+      .cvl-footer-note code {
+        background: var(--cvl-secondary);
+        padding: 1px 4px;
+        border-radius: 4px;
+        color: var(--cvl-fg);
+      }
+      .cvl-divider {
+        border: 0;
+        border-top: 1px solid var(--cvl-border);
+        margin: 14px 0;
       }
     `;
     document.head.appendChild(style);
   }
 
   // ---------------------------------------------------------------------------
-  // API Calls
+  // Status Polling
   // ---------------------------------------------------------------------------
+  function scheduleStatusPoll() {
+    if (statusPollTimer) {
+      clearTimeout(statusPollTimer);
+      statusPollTimer = null;
+    }
+    const delay = isVeilActive || statusState.locked ? STATUS_POLL_LOCKED_MS : STATUS_POLL_IDLE_MS;
+    statusPollTimer = setTimeout(() => {
+      statusPollTimer = null;
+      fetchStatus();
+    }, delay);
+  }
+
   async function fetchStatus() {
+    if (statusPollInFlight) return;
+    statusPollInFlight = true;
     try {
       const res = await fetch("/comfy-lock/status", { cache: "no-store" });
       if (!res.ok) return;
-      const data = await res.json();
-      statusState = data;
-      updateButtonLabel();
+      const raw = await readJsonSafe(res);
+      statusState = normalizeStatus(raw);
+      updateTopbarUI();
 
-      // If locked and not authenticated, immediately navigate to /comfy-lock!
-      if (data.is_locked && !data.authenticated) {
-        performDocumentLockout();
-      } else if (!data.is_locked) {
-        hideLockVeil();
+      if (statusState.locked && !statusState.authenticated) {
+        if (statusState.lock_mode === "hard_unload") {
+          hardUnloadRedirect();
+        } else {
+          showLockVeil();
+        }
+      } else if (!statusState.locked && isVeilActive) {
+        hideLockVeil({ fade: true });
+      } else if (isVeilActive) {
+        updateVeilQueueBadge();
       }
+    } catch (_) {
+      // Never drop the lock veil on transient network errors
+    } finally {
+      statusPollInFlight = false;
+      scheduleStatusPoll();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lock / Cancel Rollback
+  // ---------------------------------------------------------------------------
+  async function cancelAbortedLock() {
+    try {
+      const res = await fetch("/comfy-lock/cancel-lock", {
+        method: "POST",
+        headers: buildHeaders(false),
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = await readJsonSafe(res);
+      if (!data.cancelled) return;
+      statusState.locked = false;
+      isNavigatingToLock = false;
+      updateTopbarUI();
+      if (bc) bc.postMessage({ type: "UNLOCKED" });
+      await fetchStatus();
     } catch (_) {}
   }
 
   async function triggerLock() {
-    if (!statusState.has_password) {
-      openSettingsModal("Please set a password first to enable locking.");
+    if (isVeilActive) return;
+
+    if (!statusState.configured) {
+      openSettingsModal({
+        tab: "lock",
+        notice: "Please set a password first to enable screen locking.",
+      });
       return;
     }
 
-    // 1. Autosave unsaved graph
-    saveCurrentWorkflow();
+    const useHardUnload = statusState.lock_mode === "hard_unload";
+
+    // Close settings modal if open before locking
+    closeSettingsModal();
+
+    if (useHardUnload) {
+      saveCurrentWorkflow();
+    }
 
     try {
       const res = await fetch("/comfy-lock/lock", {
         method: "POST",
-        headers: { [CSRF_HEADER]: statusState.csrf_token || "" },
+        headers: buildHeaders(true),
+        body: JSON.stringify({}),
         cache: "no-store",
       });
-      if (res.ok) {
-        statusState.is_locked = true;
-        if (bc) bc.postMessage({ type: "LOCKED" });
-        performDocumentLockout();
+      if (!res.ok) return;
+
+      const data = await readJsonSafe(res);
+      const lockMode = VALID_LOCK_MODES.has(data.lock_mode) ? data.lock_mode : statusState.lock_mode;
+      statusState.locked = true;
+      statusState.authenticated = false;
+      statusState.lock_mode = lockMode;
+
+      if (bc) bc.postMessage({ type: "LOCKED", lock_mode: lockMode });
+
+      if (lockMode === "hard_unload") {
+        hardUnloadRedirect();
+        if (pendingLockAbortTimer) clearTimeout(pendingLockAbortTimer);
+        pendingLockAbortTimer = setTimeout(() => {
+          pendingLockAbortTimer = null;
+          if (!isNavigatingToLock) return;
+          cancelAbortedLock();
+        }, 3000);
+      } else {
+        showLockVeil();
+        scheduleStatusPoll();
       }
     } catch (_) {
-      performDocumentLockout();
+      if (useHardUnload) {
+        hardUnloadRedirect();
+      } else {
+        showLockVeil();
+      }
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Fallback In-Place Veil Overlay
+  // Zero-Reload Instant In-Place Lock Veil
   // ---------------------------------------------------------------------------
+  function clearRetryCountdown() {
+    if (retryCountdownTimer) {
+      clearInterval(retryCountdownTimer);
+      retryCountdownTimer = null;
+    }
+    retryUntilMs = 0;
+  }
+
+  function startRetryCountdown(seconds, btn, errEl, baseMsg) {
+    clearRetryCountdown();
+    const waitSec = Math.max(1, Math.ceil(Number(seconds) || 0));
+    retryUntilMs = Date.now() + waitSec * 1000;
+
+    const renderTick = () => {
+      const remaining = Math.ceil((retryUntilMs - Date.now()) / 1000);
+      if (remaining <= 0) {
+        clearRetryCountdown();
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Unlock Screen";
+        }
+        if (errEl) {
+          errEl.textContent = "";
+        }
+        return;
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = `Retry in ${remaining}s`;
+      }
+      if (errEl) {
+        errEl.textContent = baseMsg ? `${baseMsg} (${remaining}s)` : `Too many attempts. Try again in ${remaining}s.`;
+      }
+    };
+
+    renderTick();
+    retryCountdownTimer = setInterval(renderTick, 500);
+  }
+
+  function updateVeilQueueBadge() {
+    if (!veilElement) return;
+    const badge = veilElement.querySelector("#cvlVeilQueueBadge");
+    const label = veilElement.querySelector("#cvlVeilQueueText");
+    if (!badge || !label) return;
+    const info = formatQueueStatus();
+    badge.classList.toggle("is-active", info.active);
+    label.textContent = info.text;
+  }
+
   function showLockVeil() {
     ensureStyles();
-    hideCanvasElements();
+    closeSettingsModal();
 
-    if (document.getElementById("comfy-lock-veil")) return;
+    if (veilFadeTimer) {
+      clearTimeout(veilFadeTimer);
+      veilFadeTimer = null;
+    }
 
-    const veil = document.createElement("div");
-    veil.id = "comfy-lock-veil";
+    if (isVeilActive && veilElement && veilElement.isConnected) {
+      veilElement.classList.remove("cvl-veil-fading");
+      updateVeilQueueBadge();
+      const existingPw = veilElement.querySelector("#cvlVeilPw");
+      existingPw?.focus?.();
+      return;
+    }
 
-    const blockEvent = (e) => {
-      if (e.target && e.target.id === "cvlVeilPw") return;
-      e.stopPropagation();
-    };
-    veil.addEventListener("keydown", blockEvent, true);
-    veil.addEventListener("keyup", blockEvent, true);
-    veil.addEventListener("keypress", blockEvent, true);
+    isVeilActive = true;
+    isUnlockingVeil = false;
+    previousActiveElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    try {
+      previousActiveElement?.blur?.();
+    } catch (_) {}
 
-    veil.innerHTML = `
-      <div class="cvl-veil-card">
-        <div style="font-size: 38px;">🔒</div>
-        <h2>ComfyUI Screen Locked</h2>
-        <p>Your workflow is running safely in the background.<br/>Enter password to resume editing.</p>
-        <form id="cvlVeilForm" autocomplete="off">
-          <input type="password" class="cvl-input" id="cvlVeilPw" placeholder="Enter password..." autofocus required />
-          <button type="submit" class="cvl-submit-btn" id="cvlVeilBtn">Unlock Screen</button>
-          <div class="cvl-error-text" id="cvlVeilErr"></div>
-        </form>
-        <div style="margin-top: 18px; font-size: 11px; color: #6b7280; line-height: 1.4;">
-          Lost password? Run <code>EMERGENCY_UNLOCK.bat</code> in <code>custom_nodes/ComfyUI-Lock/</code>
-        </div>
-      </div>
-    `;
+    // Pause LiteGraph animation loop while hidden (keeps workflow 100% intact in memory)
+    stoppedGraphForVeil = false;
+    try {
+      const activeApp = comfyApp || window.app || app;
+      if (activeApp?.graph && typeof activeApp.graph.stop === "function") {
+        activeApp.graph.stop();
+        stoppedGraphForVeil = true;
+      }
+    } catch (_) {}
 
-    document.body.appendChild(veil);
-    attachAntiTamperGuard(veil);
+    const qInfo = formatQueueStatus();
+    const queueBadge = el(
+      "div",
+      {
+        id: "cvlVeilQueueBadge",
+        className: qInfo.active ? "cvl-queue-badge is-active" : "cvl-queue-badge",
+      },
+      el("span", { className: "cvl-queue-dot", "aria-hidden": "true" }),
+      el("span", { id: "cvlVeilQueueText", text: qInfo.text })
+    );
 
-    const input = veil.querySelector("#cvlVeilPw");
-    const errText = veil.querySelector("#cvlVeilErr");
-    const btn = veil.querySelector("#cvlVeilBtn");
+    const errText = el("div", { id: "cvlVeilErr", className: "cvl-veil-error", role: "alert" });
+    const submitBtn = el("button", {
+      type: "submit",
+      id: "cvlVeilBtn",
+      className: "cvl-veil-submit",
+      text: "Unlock Screen",
+    });
 
-    setTimeout(() => input?.focus(), 50);
+    const card = el("div", { className: "cvl-veil-card" });
 
-    veil.querySelector("#cvlVeilForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const pw = input.value;
-      if (!pw) return;
+    let pwField = null;
+    const handleUnlock = async () => {
+      if (retryUntilMs > Date.now()) return;
+      const password = pwField.input.value;
+      if (!password) {
+        errText.textContent = "Please enter your password.";
+        pwField.input.focus();
+        return;
+      }
 
-      btn.disabled = true;
-      btn.textContent = "Verifying...";
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Verifying...";
       errText.textContent = "";
 
       try {
         const res = await fetch("/comfy-lock/unlock", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            [CSRF_HEADER]: statusState.csrf_token || "",
-          },
-          body: JSON.stringify({ password: pw }),
+          headers: buildHeaders(true),
+          body: JSON.stringify({ password }),
+          cache: "no-store",
         });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data.unlocked) {
-          statusState.is_locked = false;
-          hideLockVeil();
-          updateButtonLabel();
+        const data = await readJsonSafe(res);
+        const unlocked =
+          res.ok && (data.status === "unlocked" || data.locked === false || data.unlocked === true);
+
+        if (unlocked) {
+          clearRetryCountdown();
+          statusState.locked = false;
+          statusState.authenticated = true;
+          lastActivityMs = Date.now();
           if (bc) bc.postMessage({ type: "UNLOCKED" });
-          window.location.replace("/");
+          hideLockVeil({ fade: true });
+          updateTopbarUI();
+          scheduleStatusPoll();
+          return;
+        }
+
+        pwField.input.value = "";
+        card.classList.remove("cvl-shake");
+        void card.offsetWidth;
+        card.classList.add("cvl-shake");
+
+        const retryAfter = Number(data.retry_after ?? data.lockout_remaining ?? 0);
+        if (res.status === 429 || retryAfter > 0) {
+          startRetryCountdown(
+            retryAfter > 0 ? retryAfter : 5,
+            submitBtn,
+            errText,
+            data.error || "Too many failed attempts."
+          );
         } else {
-          input.value = "";
           errText.textContent = data.error || "Incorrect password.";
-          btn.disabled = false;
-          btn.textContent = "Unlock Screen";
-          input.focus();
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Unlock Screen";
+          pwField.input.focus();
         }
       } catch (_) {
-        errText.textContent = "Connection error.";
-        btn.disabled = false;
-        btn.textContent = "Unlock Screen";
+        errText.textContent = "Connection error. Please try again.";
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Unlock Screen";
+      }
+    };
+
+    pwField = createPasswordField({
+      id: "cvlVeilPw",
+      placeholder: "Enter password...",
+      autocomplete: "current-password",
+      required: true,
+      darkVeil: true,
+      onEnter: handleUnlock,
+    });
+
+    const form = el(
+      "form",
+      {
+        id: "cvlVeilForm",
+        autocomplete: "off",
+        onSubmit: (e) => {
+          e.preventDefault();
+          handleUnlock();
+        },
+      },
+      pwField.wrap,
+      submitBtn,
+      errText
+    );
+
+    const footer = el(
+      "div",
+      { className: "cvl-veil-footer" },
+      "Lost password? Create ",
+      el("code", { text: "UNLOCK_NOW" }),
+      " in ",
+      el("code", { text: "user/default/ComfyUI-Lock/" }),
+      " or run ",
+      el("code", { text: "EMERGENCY_UNLOCK.bat" }),
+      "."
+    );
+
+    card.appendChild(el("div", { className: "cvl-icon-ring" }, createLockIcon(28)));
+    card.appendChild(el("h2", { text: "ComfyUI Screen Locked" }));
+    card.appendChild(
+      el("p", {
+        className: "cvl-veil-subtitle",
+        text: "Your workflow stays live and intact in memory. Enter your password to resume.",
+      })
+    );
+    card.appendChild(queueBadge);
+    card.appendChild(form);
+    card.appendChild(footer);
+
+    const veil = el("div", {
+      id: VEIL_ID,
+      className: "cvl-veil-grid",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": "ComfyUI Screen Locked",
+    });
+    veil.appendChild(card);
+
+    // Mount veil FIRST, then freeze all other top-level body children
+    document.body.appendChild(veil);
+    veilElement = veil;
+    freezeBodySiblings(veil);
+
+    // Trap keyboard events so shortcuts never reach ComfyUI behind the veil
+    window.addEventListener("keydown", veilKeyGuard, true);
+    window.addEventListener("keyup", veilKeyGuard, true);
+    window.addEventListener("keypress", veilKeyGuard, true);
+
+    attachAntiTamperGuard(veil);
+
+    setTimeout(() => {
+      if (isVeilActive && pwField?.input) {
+        pwField.input.focus();
+      }
+    }, 30);
+  }
+
+  function hideLockVeil({ fade = false } = {}) {
+    clearRetryCountdown();
+    disconnectAntiTamperGuard();
+
+    window.removeEventListener("keydown", veilKeyGuard, true);
+    window.removeEventListener("keyup", veilKeyGuard, true);
+    window.removeEventListener("keypress", veilKeyGuard, true);
+
+    const targetVeil = veilElement || document.getElementById(VEIL_ID);
+    isUnlockingVeil = true;
+
+    // Immediately restore siblings & resume LiteGraph so workflow is live under the fade-out
+    restoreBodySiblings();
+    if (stoppedGraphForVeil) {
+      stoppedGraphForVeil = false;
+      try {
+        const activeApp = comfyApp || window.app || app;
+        activeApp?.graph?.start?.();
+        activeApp?.graph?.setDirtyCanvas?.(true, true);
+      } catch (_) {}
+    }
+
+    const finalize = () => {
+      if (targetVeil && targetVeil.parentNode) {
+        targetVeil.remove();
+      }
+      veilElement = null;
+      isVeilActive = false;
+      isUnlockingVeil = false;
+      if (veilFadeTimer) {
+        clearTimeout(veilFadeTimer);
+        veilFadeTimer = null;
+      }
+      if (previousActiveElement && previousActiveElement.isConnected) {
+        try {
+          previousActiveElement.focus();
+        } catch (_) {}
+      }
+      previousActiveElement = null;
+    };
+
+    if (!targetVeil) {
+      finalize();
+      return;
+    }
+
+    if (fade) {
+      targetVeil.classList.add("cvl-veil-fading");
+      veilFadeTimer = setTimeout(finalize, 160);
+    } else {
+      finalize();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Two-Tab Settings & LAN / Remote Access Modal
+  // ---------------------------------------------------------------------------
+  function closeSettingsModal() {
+    if (modalKeyHandler) {
+      window.removeEventListener("keydown", modalKeyHandler, true);
+      modalKeyHandler = null;
+    }
+    const existing = document.getElementById(MODAL_ID);
+    if (existing) existing.remove();
+  }
+
+  function showInlineMessage(node, text, type = "") {
+    if (!node) return;
+    node.textContent = text;
+    node.className = "cvl-msg" + (type === "error" ? " is-error" : type === "success" ? " is-success" : "");
+  }
+
+  function buildLockTab(bodyEl, { notice = "" } = {}) {
+    clearChildren(bodyEl);
+
+    if (notice) {
+      bodyEl.appendChild(
+        el("div", { className: "cvl-banner cvl-banner-warning" }, el("div", { text: notice }))
+      );
+    }
+
+    const hasPw = statusState.configured;
+    const msgEl = el("div", { className: "cvl-msg", role: "status" });
+
+    // Password section
+    bodyEl.appendChild(
+      el("div", { className: "cvl-section-title", text: hasPw ? "Change Password" : "Setup Password" })
+    );
+
+    let currPwField = null;
+    if (hasPw) {
+      currPwField = createPasswordField({
+        id: "cvlCurrPw",
+        placeholder: "Current password",
+        autocomplete: "current-password",
+      });
+      bodyEl.appendChild(
+        el("div", { className: "cvl-form-row" }, el("label", { for: "cvlCurrPw", text: "Current Password" }), currPwField.wrap)
+      );
+    }
+
+    const newPwField = createPasswordField({
+      id: "cvlNewPw",
+      placeholder: hasPw ? "Leave blank to keep current password" : "Enter password (min 4 characters)",
+      autocomplete: "new-password",
+      required: !hasPw,
+    });
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-form-row" },
+        el("label", { for: "cvlNewPw", text: hasPw ? "New Password (optional)" : "New Password" }),
+        newPwField.wrap
+      )
+    );
+
+    const confirmPwField = createPasswordField({
+      id: "cvlConfirmPw",
+      placeholder: hasPw ? "Repeat new password" : "Confirm password",
+      autocomplete: "new-password",
+      required: !hasPw,
+    });
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-form-row" },
+        el("label", { for: "cvlConfirmPw", text: hasPw ? "Confirm New Password" : "Confirm Password" }),
+        confirmPwField.wrap
+      )
+    );
+
+    bodyEl.appendChild(el("hr", { className: "cvl-divider" }));
+    bodyEl.appendChild(el("div", { className: "cvl-section-title", text: "Behavior & Persistence" }));
+
+    // Lock Behavior
+    const lockModeSelect = el(
+      "select",
+      { id: "cvlLockMode", className: "cvl-select" },
+      el("option", {
+        value: "in_place",
+        text: "Instant In-Place Veil (No Reload — Recommended)",
+        selected: statusState.lock_mode === "in_place",
+      }),
+      el("option", {
+        value: "hard_unload",
+        text: "Hard Page Unload (Reloads ComfyUI)",
+        selected: statusState.lock_mode === "hard_unload",
+      })
+    );
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-form-row" },
+        el("label", { for: "cvlLockMode", text: "Lock Behavior" }),
+        lockModeSelect,
+        el("div", {
+          className: "cvl-helper",
+          text: "In-Place Veil hides & freezes ComfyUI instantly without losing undo history or reloading the page.",
+        })
+      )
+    );
+
+    // Restart Persistence
+    const restartSelect = el(
+      "select",
+      { id: "cvlRestartMode", className: "cvl-select" },
+      el("option", {
+        value: "persist",
+        text: "Persist Last State",
+        selected: statusState.restart_mode === "persist",
+      }),
+      el("option", {
+        value: "always_unlocked",
+        text: "Always Unlocked",
+        selected: statusState.restart_mode === "always_unlocked",
+      }),
+      el("option", {
+        value: "always_locked",
+        text: "Always Locked",
+        selected: statusState.restart_mode === "always_locked",
+      })
+    );
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-form-row" },
+        el("label", { for: "cvlRestartMode", text: "Restart Persistence" }),
+        restartSelect
+      )
+    );
+
+    // Inactivity Auto-Lock
+    const isPreset = PRESET_AUTO_LOCK_MINUTES.has(statusState.auto_lock_minutes);
+    const autoLockSelect = el(
+      "select",
+      { id: "cvlAutoLock", className: "cvl-select" },
+      el("option", { value: "0", text: "Disabled", selected: statusState.auto_lock_minutes === 0 }),
+      el("option", { value: "5", text: "5 minutes", selected: statusState.auto_lock_minutes === 5 }),
+      el("option", { value: "15", text: "15 minutes", selected: statusState.auto_lock_minutes === 15 }),
+      el("option", { value: "30", text: "30 minutes", selected: statusState.auto_lock_minutes === 30 }),
+      el("option", { value: "60", text: "60 minutes", selected: statusState.auto_lock_minutes === 60 }),
+      el("option", { value: "custom", text: "Custom minutes...", selected: !isPreset })
+    );
+
+    const customMinutesInput = el("input", {
+      type: "number",
+      id: "cvlAutoLockCustom",
+      className: "cvl-input",
+      min: "1",
+      max: "1440",
+      step: "1",
+      value: !isPreset ? String(statusState.auto_lock_minutes) : "10",
+    });
+    const customRow = el(
+      "div",
+      { className: "cvl-custom-minutes-row" },
+      customMinutesInput,
+      el("span", { className: "cvl-helper", text: "minutes (1–1440)" })
+    );
+    customRow.style.display = isPreset ? "none" : "flex";
+
+    autoLockSelect.addEventListener("change", () => {
+      customRow.style.display = autoLockSelect.value === "custom" ? "flex" : "none";
+    });
+
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-form-row" },
+        el("label", { for: "cvlAutoLock", text: "Inactivity Auto-Lock" }),
+        autoLockSelect,
+        customRow
+      )
+    );
+
+    const saveBtn = el("button", {
+      type: "submit",
+      id: "cvlSaveLockBtn",
+      className: "cvl-btn-primary",
+      text: hasPw ? "Save Settings" : "Set Password & Save",
+    });
+
+    const form = el(
+      "form",
+      {
+        id: "cvlLockSettingsForm",
+        onSubmit: async (e) => {
+          e.preventDefault();
+          showInlineMessage(msgEl, "");
+          saveBtn.disabled = true;
+
+          const newPw = newPwField.input.value;
+          const confirmPw = confirmPwField.input.value;
+          const currPw = currPwField ? currPwField.input.value : "";
+          const lockMode = VALID_LOCK_MODES.has(lockModeSelect.value) ? lockModeSelect.value : "in_place";
+          const restartMode = VALID_RESTART_MODES.has(restartSelect.value) ? restartSelect.value : "persist";
+
+          let autoLockMinutes = 0;
+          if (autoLockSelect.value === "custom") {
+            const parsed = parseInt(customMinutesInput.value, 10);
+            if (!Number.isFinite(parsed) || parsed < 1 || parsed > 1440) {
+              showInlineMessage(msgEl, "Custom auto-lock minutes must be between 1 and 1440.", "error");
+              saveBtn.disabled = false;
+              return;
+            }
+            autoLockMinutes = parsed;
+          } else {
+            autoLockMinutes = parseInt(autoLockSelect.value, 10) || 0;
+          }
+
+          if (!hasPw || newPw) {
+            if (newPw.length < 4) {
+              showInlineMessage(msgEl, "Password must be at least 4 characters.", "error");
+              saveBtn.disabled = false;
+              return;
+            }
+            if (newPw !== confirmPw) {
+              showInlineMessage(msgEl, "Passwords do not match.", "error");
+              saveBtn.disabled = false;
+              return;
+            }
+          }
+
+          try {
+            if (!hasPw) {
+              const res = await fetch("/comfy-lock/setup", {
+                method: "POST",
+                headers: buildHeaders(true),
+                body: JSON.stringify({ password: newPw }),
+              });
+              const data = await readJsonSafe(res);
+              if (!res.ok) throw new Error(data.error || "Failed to set password.");
+            } else if (newPw) {
+              const res = await fetch("/comfy-lock/password", {
+                method: "POST",
+                headers: buildHeaders(true),
+                body: JSON.stringify({ current_password: currPw, new_password: newPw }),
+              });
+              const data = await readJsonSafe(res);
+              if (!res.ok) throw new Error(data.error || "Failed to change password.");
+            }
+
+            const setRes = await fetch("/comfy-lock/settings", {
+              method: "POST",
+              headers: buildHeaders(true),
+              body: JSON.stringify({
+                restart_mode: restartMode,
+                lock_mode: lockMode,
+                auto_lock_minutes: autoLockMinutes,
+              }),
+            });
+            const setData = await readJsonSafe(setRes);
+            if (!setRes.ok) throw new Error(setData.error || "Failed to save settings.");
+
+            statusState.restart_mode = restartMode;
+            statusState.lock_mode = lockMode;
+            statusState.auto_lock_minutes = autoLockMinutes;
+            if (!hasPw) statusState.configured = true;
+
+            await fetchStatus();
+            showInlineMessage(msgEl, "Settings saved.", "success");
+            if (currPwField) currPwField.input.value = "";
+            newPwField.input.value = "";
+            confirmPwField.input.value = "";
+            saveBtn.disabled = false;
+          } catch (err) {
+            showInlineMessage(msgEl, err?.message || "Failed to save settings.", "error");
+            saveBtn.disabled = false;
+          }
+        },
+      },
+      saveBtn,
+      msgEl
+    );
+
+    // Move form inputs inside form properly by re-appending body children?
+    // Simpler: wrap saveBtn & trigger form submit using button type="button" OR attach listener cleanly.
+    // Let's keep the inputs inside the form cleanly by moving nodes already appended above.
+    const nodesToMove = Array.from(bodyEl.childNodes);
+    for (const node of nodesToMove) {
+      form.insertBefore(node, saveBtn);
+    }
+    bodyEl.appendChild(form);
+
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-footer-note" },
+        el("strong", { text: "Lost password? " }),
+        "Run ",
+        el("code", { text: "EMERGENCY_UNLOCK.bat" }),
+        " in ",
+        el("code", { text: "custom_nodes/ComfyUI-Lock/" }),
+        " or create an empty ",
+        el("code", { text: "UNLOCK_NOW" }),
+        " file in ",
+        el("code", { text: "user/default/ComfyUI-Lock/" }),
+        "."
+      )
+    );
+  }
+
+  function parseIpEntries(rawText) {
+    return rawText
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function deduplicateList(list) {
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      const clean = String(item || "").trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  }
+
+  async function buildLanTab(bodyEl) {
+    clearChildren(bodyEl);
+
+    if (!statusState.client_is_local) {
+      bodyEl.appendChild(
+        el(
+          "div",
+          { className: "cvl-banner cvl-banner-info" },
+          el("div", { className: "cvl-banner-title", text: "Localhost Access Required" }),
+          el("div", {
+            text: "LAN / Remote Access policy can only be viewed and modified directly from localhost (127.0.0.1 / ::1) for your security.",
+          })
+        )
+      );
+      return;
+    }
+
+    const loadingEl = el("div", { className: "cvl-helper", text: "Loading network access policy..." });
+    bodyEl.appendChild(loadingEl);
+
+    let policyData = null;
+    try {
+      const res = await fetch("/comfy-lock/network-policy", { cache: "no-store" });
+      if (res.status === 403) {
+        clearChildren(bodyEl);
+        bodyEl.appendChild(
+          el(
+            "div",
+            { className: "cvl-banner cvl-banner-info" },
+            el("div", { className: "cvl-banner-title", text: "Localhost Access Required" }),
+            el("div", {
+              text: "LAN / Remote Access policy can only be viewed and modified directly from localhost (127.0.0.1 / ::1).",
+            })
+          )
+        );
+        return;
+      }
+      if (!res.ok) {
+        const err = await readJsonSafe(res);
+        throw new Error(err.error || "Unable to load network policy.");
+      }
+      policyData = await readJsonSafe(res);
+    } catch (err) {
+      clearChildren(bodyEl);
+      bodyEl.appendChild(
+        el(
+          "div",
+          { className: "cvl-banner cvl-banner-warning" },
+          el("div", { className: "cvl-banner-title", text: "Failed to Load Network Policy" }),
+          el("div", { text: err?.message || "Connection error." })
+        )
+      );
+      return;
+    }
+
+    clearChildren(bodyEl);
+
+    // Local mutable draft state for this tab render
+    const draft = {
+      mode: VALID_POLICY_MODES.has(policyData.mode) ? policyData.mode : "allow_all",
+      whitelist: deduplicateList(Array.isArray(policyData.whitelist) ? policyData.whitelist : []),
+      blacklist: deduplicateList(Array.isArray(policyData.blacklist) ? policyData.blacklist : []),
+      allow_remote_password_bypass: Boolean(policyData.allow_remote_password_bypass),
+    };
+    const exposure = policyData.network_exposure || statusState.network_exposure || {};
+    const recentBlocked = Array.isArray(policyData.recent_blocked) ? policyData.recent_blocked : [];
+
+    // 1. Exposure Status Banner
+    const isExposed = Boolean(exposure.is_exposed);
+    const listenAddr = exposure.listen_address || (isExposed ? "0.0.0.0" : "127.0.0.1");
+    const listenPort = exposure.port || 8188;
+    const bannerTitle = isExposed
+      ? `ComfyUI is reachable on your network (--listen ${listenAddr}:${listenPort})`
+      : `Localhost only (${listenAddr}:${listenPort}) \u2014 not exposed to your LAN`;
+
+    const bannerChildren = [
+      el("div", { className: "cvl-banner-title", text: (isExposed ? "\u26A0\uFE0F " : "\u2705 ") + bannerTitle }),
+    ];
+    if (exposure.summary) {
+      bannerChildren.push(el("div", { text: String(exposure.summary) }));
+    }
+    if (isExposed && Array.isArray(exposure.local_ips) && exposure.local_ips.length > 0) {
+      const pills = el("div", { className: "cvl-ip-pills" });
+      for (const ip of exposure.local_ips) {
+        pills.appendChild(el("span", { className: "cvl-ip-pill", text: `${ip}:${listenPort}` }));
+      }
+      bannerChildren.push(pills);
+    }
+    bodyEl.appendChild(
+      el(
+        "div",
+        {
+          id: "cvlExposureBanner",
+          className: isExposed ? "cvl-banner cvl-banner-warning" : "cvl-banner cvl-banner-success",
+        },
+        bannerChildren
+      )
+    );
+
+    // 2. Access Policy Mode
+    const modeSelect = el(
+      "select",
+      { id: "cvlPolicyMode", className: "cvl-select" },
+      el("option", { value: "allow_all", text: "Do Nothing / Allow All (Default)", selected: draft.mode === "allow_all" }),
+      el("option", { value: "block_non_local", text: "Block All Non-Local IPs", selected: draft.mode === "block_non_local" }),
+      el("option", { value: "whitelist", text: "Whitelist Only (Allow Listed + Localhost)", selected: draft.mode === "whitelist" }),
+      el("option", { value: "blacklist", text: "Blacklist (Block Listed IPs)", selected: draft.mode === "blacklist" })
+    );
+
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-form-row" },
+        el("label", { for: "cvlPolicyMode", text: "Access Policy Mode" }),
+        modeSelect,
+        el("div", {
+          className: "cvl-helper",
+          text: "Localhost (127.0.0.1 / ::1) can never be blocked.",
+        })
+      )
+    );
+
+    // 3. Remote password bypass checkbox (shown for block_non_local & whitelist)
+    const bypassCheckbox = el("input", {
+      type: "checkbox",
+      id: "cvlRemoteBypass",
+      checked: draft.allow_remote_password_bypass,
+    });
+    const bypassRow = el(
+      "label",
+      { className: "cvl-checkbox-row", for: "cvlRemoteBypass" },
+      bypassCheckbox,
+      el(
+        "div",
+        { className: "cvl-checkbox-text" },
+        el("strong", { text: "Allow password login for blocked remote devices" }),
+        el("span", {
+          text: "When enabled and a password is set, you can still sign in from your phone or laptop using your ComfyUI-Lock password.",
+        })
+      )
+    );
+    bodyEl.appendChild(bypassRow);
+
+    // 4. IP / CIDR List Editor (shown for whitelist & blacklist)
+    const listLabel = el("label", { for: "cvlIpAddInput", text: "Allowed IPs / CIDRs" });
+    const chipList = el("div", { className: "cvl-chip-list", id: "cvlIpChipList" });
+    const addInput = el("input", {
+      type: "text",
+      id: "cvlIpAddInput",
+      className: "cvl-input",
+      placeholder: "e.g. 192.168.1.50 or 192.168.1.0/24",
+    });
+    const addBtn = el("button", {
+      type: "button",
+      className: "cvl-btn cvl-btn-sm",
+      text: "Add",
+    });
+    const listSection = el(
+      "div",
+      { className: "cvl-form-row", id: "cvlIpListSection" },
+      listLabel,
+      chipList,
+      el("div", { className: "cvl-ip-add-row" }, addInput, addBtn),
+      el("div", {
+        className: "cvl-helper",
+        text: "Supports single IPv4/IPv6 addresses and CIDR ranges. Paste multiple entries separated by commas or spaces.",
+      })
+    );
+    bodyEl.appendChild(listSection);
+
+    const getActiveListKey = () => (draft.mode === "blacklist" ? "blacklist" : "whitelist");
+
+    const renderChips = () => {
+      clearChildren(chipList);
+      const key = getActiveListKey();
+      const entries = draft[key];
+      if (entries.length === 0) {
+        chipList.appendChild(
+          el("span", {
+            className: "cvl-helper",
+            text: key === "whitelist" ? "No extra IPs whitelisted yet (localhost is always allowed)." : "No IPs blacklisted yet.",
+          })
+        );
+        return;
+      }
+      for (const entry of entries) {
+        const removeBtn = el("button", {
+          type: "button",
+          className: "cvl-chip-remove",
+          "aria-label": `Remove ${entry}`,
+          title: `Remove ${entry}`,
+          text: "\u00D7",
+          onClick: () => {
+            draft[key] = draft[key].filter((x) => x !== entry);
+            renderChips();
+          },
+        });
+        chipList.appendChild(el("span", { className: "cvl-chip" }, el("span", { text: entry }), removeBtn));
+      }
+    };
+
+    const addFromInput = () => {
+      const entries = parseIpEntries(addInput.value);
+      if (entries.length === 0) return;
+      const key = getActiveListKey();
+      draft[key] = deduplicateList([...draft[key], ...entries]);
+      addInput.value = "";
+      renderChips();
+    };
+
+    addBtn.addEventListener("click", addFromInput);
+    addInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addFromInput();
       }
     });
-  }
 
-  function hideLockVeil() {
-    if (antiTamperObserver) {
-      antiTamperObserver.disconnect();
-      antiTamperObserver = null;
-    }
-    const veil = document.getElementById("comfy-lock-veil");
-    if (veil) veil.remove();
+    const syncModeVisibility = () => {
+      draft.mode = modeSelect.value;
+      const showBypass = draft.mode === "block_non_local" || draft.mode === "whitelist";
+      const showList = draft.mode === "whitelist" || draft.mode === "blacklist";
+      bypassRow.style.display = showBypass ? "flex" : "none";
+      listSection.style.display = showList ? "block" : "none";
+      if (showList) {
+        listLabel.textContent = draft.mode === "blacklist" ? "Blocked IPs / CIDRs" : "Allowed IPs / CIDRs";
+        renderChips();
+      }
+    };
 
-    // Restore canvas display
-    const canvas = document.getElementById("graph-canvas");
-    if (canvas) canvas.style.removeProperty("display");
-    const litegraphs = document.querySelectorAll(".litegraph, #litegraph, canvas");
-    litegraphs.forEach((el) => el.style.removeProperty("display"));
-  }
+    modeSelect.addEventListener("change", syncModeVisibility);
+    syncModeVisibility();
 
-  // ---------------------------------------------------------------------------
-  // Settings Modal Dialog
-  // ---------------------------------------------------------------------------
-  function openSettingsModal(noticeMsg = "") {
-    ensureStyles();
-    const existing = document.getElementById("cvl-settings-modal");
-    if (existing) existing.remove();
+    // 5. Save Button & Inline Feedback
+    const msgEl = el("div", { className: "cvl-msg", role: "status" });
+    const savePolicyBtn = el("button", {
+      type: "button",
+      id: "cvlSavePolicyBtn",
+      className: "cvl-btn-primary",
+      text: "Save Policy",
+    });
 
-    const backdrop = document.createElement("div");
-    backdrop.id = "cvl-settings-modal";
-    backdrop.className = "cvl-modal-backdrop";
+    const savePolicy = async (customMessage = "Network policy saved.") => {
+      // Capture any un-submitted text typed in the IP add box before saving
+      if (addInput.value.trim()) {
+        addFromInput();
+      }
+      showInlineMessage(msgEl, "");
+      savePolicyBtn.disabled = true;
 
-    const hasPw = statusState.has_password;
-
-    backdrop.innerHTML = `
-      <div class="cvl-modal-box">
-        <div class="cvl-modal-header">
-          <h3>🛡️ ComfyUI-Lock Settings</h3>
-          <button type="button" class="cvl-modal-close" id="cvlCloseBtn">&times;</button>
-        </div>
-        ${noticeMsg ? `<div style="font-size: 13px; color: #f59e0b; margin-bottom: 14px;">${noticeMsg}</div>` : ""}
-
-        <form id="cvlSettingsForm">
-          ${hasPw ? `
-            <div class="cvl-form-row">
-              <label for="cvlCurrPw">Current Password</label>
-              <input type="password" class="cvl-input" id="cvlCurrPw" placeholder="Current password..." />
-            </div>
-          ` : ""}
-          <div class="cvl-form-row">
-            <label for="cvlNewPw">${hasPw ? "New Password (optional)" : "Set Password"}</label>
-            <input type="password" class="cvl-input" id="cvlNewPw" placeholder="${hasPw ? 'Leave blank to keep current' : 'Enter password...'}" ${hasPw ? '' : 'required'} />
-          </div>
-
-          <div class="cvl-form-row">
-            <label for="cvlRestartMode">Startup Persistence Mode</label>
-            <select class="cvl-input" id="cvlRestartMode" style="color: #fff; background: #11141e;">
-              <option value="persist" ${statusState.settings?.restart_mode === 'persist' ? 'selected' : ''}>Persist (remember if locked or unlocked across restarts)</option>
-              <option value="always_locked" ${statusState.settings?.restart_mode === 'always_locked' ? 'selected' : ''}>Always Locked after server restart</option>
-              <option value="always_unlocked" ${statusState.settings?.restart_mode === 'always_unlocked' ? 'selected' : ''}>Always Unlocked after server restart</option>
-            </select>
-          </div>
-
-          <div class="cvl-form-row">
-            <label for="cvlAutoLock">Inactivity Auto-Lock</label>
-            <select class="cvl-input" id="cvlAutoLock" style="color: #fff; background: #11141e;">
-              <option value="0" ${statusState.settings?.auto_lock_minutes === 0 ? 'selected' : ''}>Disabled</option>
-              <option value="5" ${statusState.settings?.auto_lock_minutes === 5 ? 'selected' : ''}>5 minutes idle</option>
-              <option value="15" ${statusState.settings?.auto_lock_minutes === 15 ? 'selected' : ''}>15 minutes idle</option>
-              <option value="30" ${statusState.settings?.auto_lock_minutes === 30 ? 'selected' : ''}>30 minutes idle</option>
-              <option value="60" ${statusState.settings?.auto_lock_minutes === 60 ? 'selected' : ''}>1 hour idle</option>
-            </select>
-          </div>
-
-          <button type="submit" class="cvl-submit-btn" id="cvlSaveBtn">Save Settings</button>
-          <div class="cvl-error-text" id="cvlModalMsg"></div>
-        </form>
-
-        <div style="margin-top: 18px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 11.5px; color: #6b7280; line-height: 1.45;">
-          <strong>Lost password?</strong> Run <code>EMERGENCY_UNLOCK.bat</code> in <code>custom_nodes/ComfyUI-Lock/</code> or create an empty file named <code>UNLOCK_NOW</code> in <code>user/default/ComfyUI-Lock/</code>.
-        </div>
-      </div>
-    `;
-
-    document.body.appendChild(backdrop);
-    backdrop.querySelector("#cvlCloseBtn").onclick = () => backdrop.remove();
-    backdrop.onclick = (e) => { if (e.target === backdrop) backdrop.remove(); };
-
-    backdrop.querySelector("#cvlSettingsForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const msgEl = backdrop.querySelector("#cvlModalMsg");
-      const saveBtn = backdrop.querySelector("#cvlSaveBtn");
-      msgEl.textContent = "";
-      saveBtn.disabled = true;
-
-      const newPw = backdrop.querySelector("#cvlNewPw")?.value || "";
-      const currPw = backdrop.querySelector("#cvlCurrPw")?.value || "";
-      const restartMode = backdrop.querySelector("#cvlRestartMode")?.value || "persist";
-      const autoLock = parseInt(backdrop.querySelector("#cvlAutoLock")?.value || "0", 10);
+      const payload = {
+        mode: draft.mode,
+        whitelist: draft.whitelist,
+        blacklist: draft.blacklist,
+        allow_remote_password_bypass: Boolean(bypassCheckbox.checked),
+      };
 
       try {
-        if (!hasPw && newPw) {
-          const res = await fetch("/comfy-lock/setup", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              [CSRF_HEADER]: statusState.csrf_token || "",
-            },
-            body: JSON.stringify({
-              new_password: newPw,
-              settings: { restart_mode: restartMode, auto_lock_minutes: autoLock },
-            }),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || "Failed to set password.");
-        } else if (hasPw && newPw) {
-          const res = await fetch("/comfy-lock/password", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              [CSRF_HEADER]: statusState.csrf_token || "",
-            },
-            body: JSON.stringify({ current_password: currPw, new_password: newPw }),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || "Failed to change password.");
-        }
-
-        const setRes = await fetch("/comfy-lock/settings", {
+        const res = await fetch("/comfy-lock/network-policy", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            [CSRF_HEADER]: statusState.csrf_token || "",
-          },
-          body: JSON.stringify({
-            settings: { restart_mode: restartMode, auto_lock_minutes: autoLock },
-          }),
+          headers: buildHeaders(true),
+          body: JSON.stringify(payload),
         });
-        const setData = await setRes.json().catch(() => ({}));
-        if (!setRes.ok) throw new Error(setData.error || "Failed to update settings.");
-
-        await fetchStatus();
-        msgEl.style.color = "#10b981";
-        msgEl.textContent = "Settings saved successfully!";
-        setTimeout(() => backdrop.remove(), 700);
-      } catch (err) {
-        msgEl.style.color = "#ef4444";
-        msgEl.textContent = err.message || "Error saving settings.";
-        saveBtn.disabled = false;
+        const data = await readJsonSafe(res);
+        if (!res.ok) {
+          showInlineMessage(msgEl, data.error || "Invalid network policy settings.", "error");
+          savePolicyBtn.disabled = false;
+          return false;
+        }
+        statusState.network_policy = {
+          mode: VALID_POLICY_MODES.has(data.mode) ? data.mode : payload.mode,
+          whitelist: Array.isArray(data.whitelist) ? data.whitelist.map(String) : payload.whitelist,
+          blacklist: Array.isArray(data.blacklist) ? data.blacklist.map(String) : payload.blacklist,
+          allow_remote_password_bypass: Boolean(
+            data.allow_remote_password_bypass ?? payload.allow_remote_password_bypass
+          ),
+        };
+        updateTopbarUI();
+        showInlineMessage(msgEl, customMessage, "success");
+        savePolicyBtn.disabled = false;
+        return true;
+      } catch (_) {
+        showInlineMessage(msgEl, "Connection error saving policy.", "error");
+        savePolicyBtn.disabled = false;
+        return false;
       }
+    };
+
+    savePolicyBtn.addEventListener("click", () => savePolicy());
+    bodyEl.appendChild(savePolicyBtn);
+    bodyEl.appendChild(msgEl);
+
+    // 6. Recent Blocked Connections Log
+    const logList = el("div", { className: "cvl-log-list", id: "cvlBlockedLogList" });
+    const renderBlockedLog = (entries) => {
+      clearChildren(logList);
+      if (!entries || entries.length === 0) {
+        logList.appendChild(el("div", { className: "cvl-log-empty", text: "No blocked connections recorded." }));
+        return;
+      }
+      for (const item of entries) {
+        const ip = String(item?.ip || "unknown");
+        const method = String(item?.method || "");
+        const path = String(item?.path || "");
+        const reason = String(item?.reason || "blocked");
+        const timeStr = formatTimestamp(item?.timestamp);
+
+        const wlBtn = el("button", {
+          type: "button",
+          className: "cvl-btn cvl-btn-sm",
+          text: "+ Whitelist",
+          onClick: async () => {
+            draft.whitelist = deduplicateList([...draft.whitelist, ip]);
+            if (draft.mode === "whitelist") {
+              renderChips();
+            }
+            await savePolicy(`Added ${ip} to whitelist.`);
+          },
+        });
+
+        const metaTextParts = [];
+        if (method || path) metaTextParts.push(`${method} ${path}`.trim());
+        if (reason) metaTextParts.push(reason);
+        if (timeStr) metaTextParts.push(timeStr);
+
+        logList.appendChild(
+          el(
+            "div",
+            { className: "cvl-log-row" },
+            el(
+              "div",
+              { className: "cvl-log-meta" },
+              el("div", { className: "cvl-log-top" }, el("span", { className: "cvl-log-ip", text: ip })),
+              el("div", { className: "cvl-log-sub", text: metaTextParts.join(" \u2022 ") })
+            ),
+            wlBtn
+          )
+        );
+      }
+    };
+
+    const logTitle = el("span", {
+      className: "cvl-section-title",
+      style: "margin:0;",
+      text: `Recent Blocked Connections (${recentBlocked.length})`,
     });
+
+    const clearBtn = el("button", {
+      type: "button",
+      className: "cvl-btn cvl-btn-sm",
+      id: "cvlClearLogBtn",
+      text: "Clear",
+      onClick: async () => {
+        clearBtn.disabled = true;
+        try {
+          const res = await fetch("/comfy-lock/network-policy/clear-log", {
+            method: "POST",
+            headers: buildHeaders(true),
+            body: JSON.stringify({}),
+          });
+          if (res.ok) {
+            renderBlockedLog([]);
+            logTitle.textContent = "Recent Blocked Connections (0)";
+            showInlineMessage(msgEl, "Blocked connection log cleared.", "success");
+          } else {
+            const data = await readJsonSafe(res);
+            showInlineMessage(msgEl, data.error || "Failed to clear log.", "error");
+          }
+        } catch (_) {
+          showInlineMessage(msgEl, "Connection error clearing log.", "error");
+        } finally {
+          clearBtn.disabled = false;
+        }
+      },
+    });
+
+    bodyEl.appendChild(el("div", { className: "cvl-log-header" }, logTitle, clearBtn));
+    renderBlockedLog(recentBlocked);
+    bodyEl.appendChild(logList);
+  }
+
+  function openSettingsModal(options = {}) {
+    ensureStyles();
+    closeSettingsModal();
+
+    const opts = typeof options === "string" ? { notice: options } : options || {};
+    const initialTab = opts.tab === "lan" ? "lan" : "lock";
+    activeModalTab = initialTab;
+
+    const backdrop = el("div", {
+      id: MODAL_ID,
+      className: "cvl-modal-backdrop",
+      onClick: (e) => {
+        if (e.target === backdrop) closeSettingsModal();
+      },
+    });
+
+    const bodyEl = el("div", { className: "cvl-modal-body", id: "cvlModalBody" });
+
+    const lockTabBtn = el("button", {
+      type: "button",
+      className: "cvl-tab-btn",
+      id: "cvlTabLock",
+      role: "tab",
+      text: "\uD83D\uDD12 Screen Lock",
+    });
+    const lanTabBtn = el("button", {
+      type: "button",
+      className: "cvl-tab-btn",
+      id: "cvlTabLan",
+      role: "tab",
+      text: "\uD83D\uDEE1\uFE0F LAN / Remote Access",
+    });
+
+    const switchTab = (tab) => {
+      activeModalTab = tab;
+      lockTabBtn.classList.toggle("is-active", tab === "lock");
+      lockTabBtn.setAttribute("aria-selected", tab === "lock" ? "true" : "false");
+      lanTabBtn.classList.toggle("is-active", tab === "lan");
+      lanTabBtn.setAttribute("aria-selected", tab === "lan" ? "true" : "false");
+      if (tab === "lan") {
+        buildLanTab(bodyEl);
+      } else {
+        buildLockTab(bodyEl, { notice: opts.notice || "" });
+      }
+    };
+
+    lockTabBtn.addEventListener("click", () => switchTab("lock"));
+    lanTabBtn.addEventListener("click", () => switchTab("lan"));
+
+    const closeBtn = el("button", {
+      type: "button",
+      className: "cvl-modal-close",
+      id: "cvlCloseBtn",
+      "aria-label": "Close",
+      text: "\u00D7",
+      onClick: closeSettingsModal,
+    });
+
+    const header = el(
+      "div",
+      { className: "cvl-modal-header" },
+      el("h3", { className: "cvl-modal-title" }, createShieldIcon(18), el("span", { text: "ComfyUI-Lock" })),
+      closeBtn
+    );
+
+    const tabs = el("div", { className: "cvl-tabs", role: "tablist" }, lockTabBtn, lanTabBtn);
+    const modalBox = el("div", { className: "cvl-modal-box", role: "dialog", "aria-modal": "true" }, header, tabs, bodyEl);
+    backdrop.appendChild(modalBox);
+    document.body.appendChild(backdrop);
+
+    modalKeyHandler = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeSettingsModal();
+      }
+    };
+    window.addEventListener("keydown", modalKeyHandler, true);
+
+    switchTab(activeModalTab);
   }
 
   // ---------------------------------------------------------------------------
-  // Topbar Button & UI Integration
+  // Topbar Integration (ComfyUI 1.61+ clean, single mount, status dot)
   // ---------------------------------------------------------------------------
-  let lockBtnEl = null;
-  let topbarGroupEl = null;
-
-  function updateButtonLabel() {
-    if (!lockBtnEl) {
-      lockBtnEl = topbarGroupEl?.querySelector?.(".cvl-btn");
+  function updateTopbarUI() {
+    if (lockBtnEl) {
+      if (statusState.configured) {
+        lockBtnEl.textContent = "\uD83D\uDD12 Lock";
+        lockBtnEl.title = "Lock ComfyUI Screen (Ctrl+Shift+L)";
+      } else {
+        lockBtnEl.textContent = "\uD83D\uDD12 Setup Lock";
+        lockBtnEl.title = "Set up ComfyUI-Lock password";
+      }
     }
-    if (!lockBtnEl) return;
-    if (statusState.has_password) {
-      lockBtnEl.textContent = "🔒 Lock";
-      lockBtnEl.title = "Lock ComfyUI Screen (Ctrl+Shift+L)";
-    } else {
-      lockBtnEl.textContent = "🔒 Setup Lock";
-      lockBtnEl.title = "Setup Lock Password";
+    if (settingsDotEl && settingsBtnEl) {
+      const isExposed = Boolean(statusState.network_exposure?.is_exposed);
+      const policyMode = statusState.network_policy?.mode || "allow_all";
+      settingsDotEl.className = "cvl-status-dot";
+      if (policyMode !== "allow_all") {
+        settingsDotEl.classList.add("is-active");
+        settingsBtnEl.title = `ComfyUI-Lock Settings & LAN Firewall (Active: ${policyMode})`;
+      } else if (isExposed) {
+        settingsDotEl.classList.add("is-warning");
+        settingsBtnEl.title = "ComfyUI-Lock Settings (Warning: ComfyUI is reachable on your LAN)";
+      } else {
+        settingsBtnEl.title = "ComfyUI-Lock Settings & LAN Access";
+      }
     }
   }
 
-  function cleanupDuplicateGroups() {
+  function cleanupDuplicateTopbarGroups() {
     const shadowRoot = comfyApp?.menu?.element?.getRootNode?.();
-    const shadowMatches = shadowRoot?.querySelectorAll?.("#comfy-lock-topbar-group, .cvl-topbar-group") || [];
-    const docMatches = document.querySelectorAll("#comfy-lock-topbar-group, .cvl-topbar-group") || [];
+    const shadowMatches =
+      shadowRoot && shadowRoot !== document && typeof shadowRoot.querySelectorAll === "function"
+        ? Array.from(shadowRoot.querySelectorAll(`#${TOPBAR_ID}, .cvl-topbar-group`))
+        : [];
+    const docMatches = Array.from(document.querySelectorAll(`#${TOPBAR_ID}, .cvl-topbar-group`));
 
-    const list = [...Array.from(docMatches), ...Array.from(shadowMatches)];
     const unique = [];
-    for (const el of list) {
-      if (!unique.includes(el)) {
-        unique.push(el);
-      }
+    for (const node of [...docMatches, ...shadowMatches]) {
+      if (!unique.includes(node)) unique.push(node);
     }
-    // Remove any extra duplicates
-    if (unique.length > 1) {
-      for (let i = 1; i < unique.length; i++) {
-        unique[i].remove();
-      }
+    for (let i = 1; i < unique.length; i++) {
+      unique[i].remove();
     }
     return unique[0] || null;
   }
@@ -639,168 +2546,161 @@ import { app } from "../../../scripts/app.js";
   function injectTopbarButtons(allowFloatingFallback = false) {
     ensureStyles();
 
-    // Deduplicate any existing groups in regular DOM or shadow DOM
-    const existing = cleanupDuplicateGroups();
+    const existing = cleanupDuplicateTopbarGroups();
     if (existing && !existing.classList.contains("cvl-floating-pill")) {
       topbarGroupEl = existing;
-      lockBtnEl = existing.querySelector(".cvl-btn");
-      updateButtonLabel();
+      lockBtnEl = existing.querySelector("#cvlTopbarLockBtn") || existing.querySelector(".cvl-btn");
+      settingsBtnEl = existing.querySelector("#cvlTopbarSettingsBtn");
+      settingsDotEl = existing.querySelector(".cvl-status-dot");
+      updateTopbarUI();
       return true;
     }
 
     if (topbarGroupEl && topbarGroupEl.isConnected && !topbarGroupEl.classList.contains("cvl-floating-pill")) {
-      updateButtonLabel();
+      updateTopbarUI();
       return true;
     }
 
+    if (!topbarGroupEl) {
+      lockBtnEl = el("button", {
+        type: "button",
+        id: "cvlTopbarLockBtn",
+        className: "cvl-btn",
+        text: "\uD83D\uDD12 Lock",
+        onClick: () => triggerLock(),
+      });
+
+      settingsDotEl = el("span", { className: "cvl-status-dot", "aria-hidden": "true" });
+      settingsBtnEl = el(
+        "button",
+        {
+          type: "button",
+          id: "cvlTopbarSettingsBtn",
+          className: "cvl-btn cvl-btn-icon",
+          "aria-label": "ComfyUI-Lock Settings & LAN Access",
+          title: "ComfyUI-Lock Settings & LAN Access",
+          onClick: () => openSettingsModal({ tab: "lock" }),
+        },
+        createShieldIcon(15),
+        settingsDotEl
+      );
+
+      topbarGroupEl = el("div", { id: TOPBAR_ID, className: "cvl-topbar-group" }, lockBtnEl, settingsBtnEl);
+    }
+
+    updateTopbarUI();
+
+    const clearFloating = () => {
+      topbarGroupEl.classList.remove("cvl-floating-pill");
+      topbarGroupEl.style.marginTop = "";
+    };
+
     const menuSettingsEl = comfyApp?.menu?.settingsGroup?.element;
+    if (menuSettingsEl && menuSettingsEl.parentNode) {
+      clearFloating();
+      menuSettingsEl.before(topbarGroupEl);
+      return true;
+    }
+
     const menuActionsEl = comfyApp?.menu?.actionsGroup?.element;
+    if (menuActionsEl && menuActionsEl.parentNode) {
+      clearFloating();
+      menuActionsEl.after(topbarGroupEl);
+      return true;
+    }
+
     const v2Container =
+      document.querySelector(".actionbar-container") ||
       document.querySelector(".comfyui-menu-right") ||
       document.querySelector(".p-menubar-end") ||
       document.querySelector(".action-bar") ||
       document.querySelector(".comfyui-menu");
-    const classicMenu = document.querySelector(".comfy-menu");
-
-    let group = existing || topbarGroupEl;
-    if (!group) {
-      group = document.createElement("div");
-      group.id = "comfy-lock-topbar-group";
-      group.className = "cvl-topbar-group";
-
-      lockBtnEl = document.createElement("button");
-      lockBtnEl.type = "button";
-      lockBtnEl.className = "cvl-btn";
-      lockBtnEl.textContent = "🔒 Lock";
-      lockBtnEl.onclick = () => {
-        if (statusState.has_password) {
-          triggerLock();
-        } else {
-          openSettingsModal("Please set a password first to enable screen locking.");
-        }
-      };
-
-      const settingsBtn = document.createElement("button");
-      settingsBtn.type = "button";
-      settingsBtn.className = "cvl-btn cvl-btn-icon";
-      settingsBtn.textContent = "⚙️";
-      settingsBtn.title = "Lock Settings";
-      settingsBtn.onclick = () => openSettingsModal();
-
-      group.appendChild(lockBtnEl);
-      group.appendChild(settingsBtn);
-    }
-    topbarGroupEl = group;
-    updateButtonLabel();
-
-    // 1. Try mounting before ComfyUI V2 settings button group
-    if (menuSettingsEl && menuSettingsEl.parentNode) {
-      if (group.classList.contains("cvl-floating-pill")) {
-        group.classList.remove("cvl-floating-pill");
-        group.style.cssText = "";
-      }
-      menuSettingsEl.before(group);
-      return true;
-    }
-
-    // 2. Try mounting after ComfyUI V2 action group
-    if (menuActionsEl && menuActionsEl.parentNode) {
-      if (group.classList.contains("cvl-floating-pill")) {
-        group.classList.remove("cvl-floating-pill");
-        group.style.cssText = "";
-      }
-      menuActionsEl.after(group);
-      return true;
-    }
-
-    // 3. Try mounting into modern menu DOM container
     if (v2Container) {
-      if (group.classList.contains("cvl-floating-pill")) {
-        group.classList.remove("cvl-floating-pill");
-        group.style.cssText = "";
-      }
-      v2Container.prepend(group);
+      clearFloating();
+      v2Container.prepend(topbarGroupEl);
       return true;
     }
 
-    // 4. Try mounting into classic floating menu
+    const classicMenu = document.querySelector(".comfy-menu");
     if (classicMenu) {
-      if (group.classList.contains("cvl-floating-pill")) {
-        group.classList.remove("cvl-floating-pill");
-        group.style.cssText = "";
-      }
-      group.style.marginTop = "6px";
-      classicMenu.appendChild(group);
+      clearFloating();
+      topbarGroupEl.style.marginTop = "6px";
+      classicMenu.appendChild(topbarGroupEl);
       return true;
     }
 
-    // 5. Fallback floating pill in top-right if neither menu exists yet
-    if (allowFloatingFallback && !topbarGroupEl?.isConnected) {
-      group.classList.add("cvl-floating-pill");
-      group.style.cssText =
-        "position:fixed;top:10px;right:14px;z-index:9999;background:rgba(18,22,32,0.92);padding:4px 8px;border-radius:10px;border:1px solid rgba(255,255,255,0.15);box-shadow:0 8px 24px rgba(0,0,0,0.6);";
-      document.body.appendChild(group);
+    if (allowFloatingFallback && !topbarGroupEl.isConnected) {
+      topbarGroupEl.classList.add("cvl-floating-pill");
+      document.body.appendChild(topbarGroupEl);
       return false;
     }
 
     return false;
   }
 
+  // ---------------------------------------------------------------------------
+  // ComfyUI Settings Panel (registered ONCE, zero boot-time POSTs!)
+  // ---------------------------------------------------------------------------
   function registerComfySettings() {
+    if (settingsRegistered) return;
     const activeApp = comfyApp || window.app || app;
-    if (!activeApp?.ui?.settings || typeof activeApp.ui.settings.addSetting !== "function") {
+    const settingsApi = activeApp?.ui?.settings;
+    if (!settingsApi || typeof settingsApi.addSetting !== "function") return;
+
+    const settingId = "ComfyUI.Lock.Settings";
+    if (settingsApi.settingsLookup && settingsApi.settingsLookup[settingId]) {
+      settingsRegistered = true;
       return;
     }
-    try {
-      activeApp.ui.settings.addSetting({
-        id: "ComfyUI.Lock.Settings",
-        name: "🛡️ ComfyUI-Lock: Screen Lock Settings",
-        type: () => {
-          const btn = document.createElement("button");
-          btn.className = "cvl-btn";
-          btn.textContent = "Open Lock Settings...";
-          btn.type = "button";
-          btn.onclick = () => openSettingsModal();
-          return btn;
-        },
-      });
-    } catch (_) {}
 
+    settingsRegistered = true;
     try {
-      activeApp.ui.settings.addSetting({
-        id: "ComfyUI.Lock.RestartMode",
-        name: "🛡️ ComfyUI-Lock: Startup Persistence Mode",
-        type: "combo",
-        defaultValue: statusState.settings?.restart_mode || "persist",
-        options: [
-          { value: "persist", text: "Persist (remember if locked or unlocked across restarts)" },
-          { value: "always_locked", text: "Always Locked after server restart" },
-          { value: "always_unlocked", text: "Always Unlocked after server restart" },
-        ],
-        onChange: async (newVal) => {
-          if (newVal) {
-            try {
-              await fetch("/comfy-lock/settings", {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  [CSRF_HEADER]: statusState.csrf_token || "",
-                },
-                body: JSON.stringify({
-                  settings: { restart_mode: newVal },
-                }),
-              });
-            } catch (_) {}
-          }
+      settingsApi.addSetting({
+        id: settingId,
+        name: "\uD83D\uDEE1\uFE0F ComfyUI-Lock: Screen Lock & LAN Access",
+        type: () => {
+          return el("button", {
+            type: "button",
+            className: "cvl-btn",
+            text: "Open Lock & LAN Settings...",
+            onClick: () => openSettingsModal({ tab: "lock" }),
+          });
         },
       });
-    } catch (_) {}
+    } catch (_) {
+      // Ignore if already registered by an external reload
+    }
   }
 
   // ---------------------------------------------------------------------------
-  // Hotkey & Extension Setup
+  // Inactivity Auto-Lock Tracker
+  // ---------------------------------------------------------------------------
+  function recordUserActivity() {
+    if (isVeilActive) return;
+    lastActivityMs = Date.now();
+  }
+
+  function startAutoLockMonitor() {
+    if (autoLockTimer) return;
+    const events = ["pointerdown", "mousemove", "keydown", "wheel", "touchstart"];
+    for (const ev of events) {
+      window.addEventListener(ev, recordUserActivity, { passive: true });
+    }
+    autoLockTimer = setInterval(() => {
+      if (isVeilActive || !statusState.configured) return;
+      const mins = Number(statusState.auto_lock_minutes || 0);
+      if (mins <= 0) return;
+      if (Date.now() - lastActivityMs >= mins * 60 * 1000) {
+        triggerLock();
+      }
+    }, AUTO_LOCK_CHECK_MS);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hotkey (Ctrl+Shift+L) & Extension Registration
   // ---------------------------------------------------------------------------
   window.addEventListener("keydown", (e) => {
+    if (isVeilActive) return;
     if (e.ctrlKey && e.shiftKey && (e.key === "L" || e.key === "l")) {
       e.preventDefault();
       triggerLock();
@@ -813,40 +2713,38 @@ import { app } from "../../../scripts/app.js";
     commands: [
       {
         id: "Comfy.Lock.LockNow",
-        label: "🔒 Lock ComfyUI Screen",
+        label: "\uD83D\uDD12 Lock ComfyUI Screen",
         icon: "pi pi-lock",
-        function: () => {
-          if (statusState.has_password) {
-            triggerLock();
-          } else {
-            openSettingsModal("Please set a password first to enable screen locking.");
-          }
-        },
+        function: () => triggerLock(),
       },
       {
         id: "Comfy.Lock.OpenSettings",
-        label: "🛡️ ComfyUI-Lock Settings",
-        icon: "pi pi-cog",
-        function: () => {
-          openSettingsModal();
-        },
+        label: "\uD83D\uDEE1\uFE0F ComfyUI-Lock Settings",
+        icon: "pi pi-shield",
+        function: () => openSettingsModal({ tab: "lock" }),
+      },
+      {
+        id: "Comfy.Lock.OpenLanPolicy",
+        label: "\uD83D\uDEE1\uFE0F ComfyUI-Lock LAN / Remote Access",
+        icon: "pi pi-globe",
+        function: () => openSettingsModal({ tab: "lan" }),
       },
     ],
     menuCommands: [
       {
         path: ["Extensions", "ComfyUI-Lock"],
-        commands: ["Comfy.Lock.LockNow", "Comfy.Lock.OpenSettings"],
+        commands: ["Comfy.Lock.LockNow", "Comfy.Lock.OpenSettings", "Comfy.Lock.OpenLanPolicy"],
       },
     ],
     init() {
       registerComfySettings();
     },
     async setup() {
-      await fetchStatus();
       registerComfySettings();
-      const mounted = injectTopbarButtons(false);
+      await fetchStatus();
+      startAutoLockMonitor();
 
-      // Periodically check for menu mounting during initial page load, stop once mounted
+      const mounted = injectTopbarButtons(false);
       if (!mounted) {
         let attempts = 0;
         const pollInterval = setInterval(() => {
@@ -857,9 +2755,6 @@ import { app } from "../../../scripts/app.js";
           }
         }, 500);
       }
-
-      // Poll status every 3.5 seconds
-      setInterval(fetchStatus, 3500);
     },
   });
 })();

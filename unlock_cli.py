@@ -7,6 +7,7 @@ Usage examples:
   python unlock_cli.py --status
   python unlock_cli.py --unlock
   python unlock_cli.py --reset-password
+  python unlock_cli.py --reset-network-policy
   python unlock_cli.py --set-password "MyStrongPassword"
   python unlock_cli.py --lock
   python unlock_cli.py --mode persist|always_locked|always_unlocked
@@ -26,8 +27,18 @@ from backend.state import (
     VALID_RESTART_MODES,
     VaultLockState,
     _atomic_write_json,
+    get_network_exposure,
     resolve_user_data_dir,
 )
+
+
+def _write_sentinel(target_dir: str, name: str, content: str) -> None:
+    sentinel_path = os.path.join(target_dir, name)
+    try:
+        with open(sentinel_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except OSError:
+        pass
 
 
 def perform_cli_unlock(user_dir: Optional[str] = None) -> VaultLockState:
@@ -39,14 +50,7 @@ def perform_cli_unlock(user_dir: Optional[str] = None) -> VaultLockState:
     state.lockout_until = 0.0
     state.auth_epoch += 1
     state._save_state()
-
-    # Drop UNLOCK_NOW sentinel for live running process
-    sentinel_path = os.path.join(target_dir, "UNLOCK_NOW")
-    try:
-        with open(sentinel_path, "w", encoding="utf-8") as f:
-            f.write("unlock\n")
-    except OSError:
-        pass
+    _write_sentinel(target_dir, "UNLOCK_NOW", "unlock\n")
     return state
 
 
@@ -64,14 +68,16 @@ def perform_cli_reset_password(user_dir: Optional[str] = None) -> VaultLockState
     state.lockout_until = 0.0
     state.auth_epoch += 1
     state._save_state()
+    _write_sentinel(target_dir, "RESET_NOW", "reset\n")
+    return state
 
-    # Drop RESET_NOW sentinel for live running process
-    sentinel_path = os.path.join(target_dir, "RESET_NOW")
-    try:
-        with open(sentinel_path, "w", encoding="utf-8") as f:
-            f.write("reset\n")
-    except OSError:
-        pass
+
+def perform_cli_reset_network_policy(user_dir: Optional[str] = None) -> VaultLockState:
+    """Reset Remote / LAN Access Policy back to allow_all on disk and trigger live reload."""
+    target_dir = resolve_user_data_dir(user_dir)
+    state = VaultLockState(user_dir=target_dir)
+    state.reset_network_policy()
+    _write_sentinel(target_dir, "RESET_NETWORK_POLICY_NOW", "reset\n")
     return state
 
 
@@ -92,19 +98,32 @@ def perform_cli_set_password(new_password: str, user_dir: Optional[str] = None) 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="ComfyUI-Lock — Local Administration & Emergency Recovery CLI"
+        description="ComfyUI-Lock -- Local Administration & Emergency Recovery CLI"
     )
     parser.add_argument("--user-dir", default=None, help="Custom user data directory.")
-    parser.add_argument("--status", action="store_true", help="Show current lock status.")
+    parser.add_argument("--status", action="store_true", help="Show current lock and network policy status.")
     parser.add_argument("--unlock", action="store_true", help="Unlock ComfyUI immediately.")
     parser.add_argument("--reset-password", action="store_true", help="Unlock and clear password.")
+    parser.add_argument(
+        "--reset-network-policy",
+        action="store_true",
+        help="Reset Remote / LAN Access Policy back to allow_all.",
+    )
     parser.add_argument("--set-password", metavar="PASSWORD", default=None, help="Set new password.")
     parser.add_argument("--lock", action="store_true", help="Lock ComfyUI immediately.")
     parser.add_argument("--mode", choices=VALID_RESTART_MODES, default=None, help="Set restart mode.")
 
     args = parser.parse_args(argv)
 
-    if not any([args.status, args.unlock, args.reset_password, args.set_password, args.lock, args.mode]):
+    if not any([
+        args.status,
+        args.unlock,
+        args.reset_password,
+        args.reset_network_policy,
+        args.set_password,
+        args.lock,
+        args.mode,
+    ]):
         args.status = True
 
     if args.reset_password:
@@ -112,6 +131,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("[ComfyUI-Lock CLI] SUCCESS: Password removed and ComfyUI unlocked.")
         print(f"  Data Directory : {state.user_dir}")
         return 0
+
+    if args.reset_network_policy:
+        state = perform_cli_reset_network_policy(args.user_dir)
+        print("[ComfyUI-Lock CLI] SUCCESS: Remote / LAN Access Policy reset to 'allow_all'.")
+        print(f"  Data Directory : {state.user_dir}")
+        if not args.status and not args.unlock and not args.lock and not args.mode and args.set_password is None:
+            return 0
 
     if args.set_password is not None:
         try:
@@ -144,16 +170,29 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.status:
         status = state.get_public_status()
+        net = state.get_network_policy()
+        exposure = get_network_exposure()
         print("==============================================================")
-        print("  ComfyUI-Lock — Current Status")
+        print("  ComfyUI-Lock -- Current Status")
         print("==============================================================")
         print(f"  Data Directory   : {state.user_dir}")
-        print(f"  Lock State       : {'LOCKED' if status['is_locked'] else 'UNLOCKED'}")
-        print(f"  Password Set     : {'Yes' if status['has_password'] else 'No'}")
+        print(f"  Lock State       : {'LOCKED' if status['locked'] else 'UNLOCKED'}")
+        print(f"  Password Set     : {'Yes' if status['configured'] else 'No'}")
         print(f"  Failed Attempts  : {status['failed_attempts']}")
         print(f"  Lockout Remaining: {status['lockout_remaining']}s")
-        print(f"  Restart Mode     : {status['settings'].get('restart_mode')}")
-        print(f"  Auto-Lock Timer  : {status['settings'].get('auto_lock_minutes')} min")
+        print(f"  Lock Mode        : {status['lock_mode']}")
+        print(f"  Restart Mode     : {status['restart_mode']}")
+        print(f"  Auto-Lock Timer  : {status['auto_lock_minutes']} min")
+        print("--------------------------------------------------------------")
+        print("  Remote / LAN Access Policy")
+        print("--------------------------------------------------------------")
+        print(f"  Policy Mode      : {net['mode']}")
+        print(f"  Password Bypass  : {'Enabled' if net['allow_remote_password_bypass'] else 'Disabled'}")
+        print(f"  Whitelist        : {', '.join(net['whitelist']) if net['whitelist'] else '(empty)'}")
+        print(f"  Blacklist        : {', '.join(net['blacklist']) if net['blacklist'] else '(empty)'}")
+        print(f"  Network Exposure : {exposure['summary']}")
+        if exposure["local_ips"]:
+            print(f"  Local LAN IPs    : {', '.join(exposure['local_ips'])}")
         print("==============================================================")
 
     return 0

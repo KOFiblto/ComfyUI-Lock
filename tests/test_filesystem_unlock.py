@@ -1,54 +1,50 @@
 """
 Unit tests for live filesystem emergency unlock & CLI recovery:
-- UNLOCK_NOW sentinel file live detection
+- UNLOCK_NOW sentinel file live detection (also clears lockout)
 - RESET_NOW sentinel file live password reset & unlock
+- RESET_NETWORK_POLICY_NOW sentinel file live reset
 - Deleting lock_state.json while locked -> instant live unlock
 - Deleting lock_vault.json while locked -> instant live password reset & unlock
-- unlock_cli.py commands (--set-password, --lock, --status, --unlock, --mode, --reset-password)
+- unlock_cli.py commands (--set-password, --lock, --status, --unlock, --mode, --reset-password, --reset-network-policy)
 """
 
-import json
+import io
+from contextlib import redirect_stdout
 import os
 import shutil
 import sys
+import tempfile
 import unittest
-import uuid
 
 sys.path.insert(0, os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from backend.state import VaultLockState, resolve_user_data_dir
+from backend.state import VaultLockState
 import unlock_cli
 
 
 class TestFilesystemEmergencyUnlock(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        base_dir = resolve_user_data_dir()
-        self.test_dir = os.path.join(base_dir, "_test_runs", f"fs_{uuid.uuid4().hex[:10]}")
-        os.makedirs(self.test_dir, exist_ok=True)
+        self.test_dir = tempfile.mkdtemp(prefix="comfy_lock_fs_")
 
     def tearDown(self):
-        if os.path.exists(self.test_dir):
-            shutil.rmtree(self.test_dir, ignore_errors=True)
-        parent = os.path.dirname(self.test_dir)
-        if os.path.exists(parent) and not os.listdir(parent):
-            try:
-                os.rmdir(parent)
-            except OSError:
-                pass
+        shutil.rmtree(self.test_dir, ignore_errors=True)
 
     async def test_live_unlock_via_unlock_now_sentinel_file(self):
         state = VaultLockState(user_dir=self.test_dir)
         await state.set_initial_password("MyLockedPass!")
         state.lock_now()
+        state.failed_attempts = 5
+        state.lockout_until = 9999999999.0
         self.assertTrue(state.is_locked)
 
-        # Drop UNLOCK_NOW in user_dir while state is live in memory
         trigger_file = os.path.join(self.test_dir, "UNLOCK_NOW")
         with open(trigger_file, "w", encoding="utf-8") as f:
             f.write("unlock")
 
         state._check_filesystem_overrides()
         self.assertFalse(state.is_locked)
+        self.assertEqual(state.failed_attempts, 0)
+        self.assertEqual(state.get_remaining_lockout(), 0.0)
         self.assertTrue(state.has_password())
         self.assertFalse(os.path.exists(trigger_file))
 
@@ -56,6 +52,7 @@ class TestFilesystemEmergencyUnlock(unittest.IsolatedAsyncioTestCase):
         state = VaultLockState(user_dir=self.test_dir)
         await state.set_initial_password("ForgottenPass!")
         state.lock_now()
+        old_token = state.session_manager.create_session(state.auth_epoch)
         self.assertTrue(state.is_locked)
 
         trigger_file = os.path.join(self.test_dir, "RESET_NOW")
@@ -65,6 +62,22 @@ class TestFilesystemEmergencyUnlock(unittest.IsolatedAsyncioTestCase):
         state._check_filesystem_overrides()
         self.assertFalse(state.is_locked)
         self.assertFalse(state.has_password())
+        self.assertFalse(os.path.exists(trigger_file))
+        self.assertFalse(state.session_manager.validate_session(old_token, state.auth_epoch))
+
+    async def test_live_reset_network_policy_sentinel(self):
+        state = VaultLockState(user_dir=self.test_dir)
+        state.update_network_policy({"mode": "block_non_local", "whitelist": ["192.168.1.10"]})
+        self.assertEqual(state.get_network_policy()["mode"], "block_non_local")
+
+        trigger_file = os.path.join(self.test_dir, "RESET_NETWORK_POLICY_NOW")
+        with open(trigger_file, "w", encoding="utf-8") as f:
+            f.write("reset")
+
+        state._check_filesystem_overrides()
+        policy = state.get_network_policy()
+        self.assertEqual(policy["mode"], "allow_all")
+        self.assertEqual(policy["whitelist"], [])
         self.assertFalse(os.path.exists(trigger_file))
 
     async def test_live_unlock_by_deleting_lock_state_json(self):
@@ -120,6 +133,26 @@ class TestFilesystemEmergencyUnlock(unittest.IsolatedAsyncioTestCase):
         live_state._check_filesystem_overrides()
         self.assertFalse(live_state.is_locked)
         self.assertFalse(live_state.has_password())
+
+        # 6. Restrict network policy, verify --status prints it, then --reset-network-policy
+        live_state.update_network_policy({
+            "mode": "whitelist",
+            "whitelist": ["192.168.1.42"],
+            "allow_remote_password_bypass": True,
+        })
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = unlock_cli.main(["--user-dir", self.test_dir, "--status"])
+        self.assertEqual(rc, 0)
+        output = buf.getvalue()
+        self.assertIn("whitelist", output)
+        self.assertIn("192.168.1.42", output)
+        self.assertIn("in_place", output)
+
+        rc = unlock_cli.main(["--user-dir", self.test_dir, "--reset-network-policy"])
+        self.assertEqual(rc, 0)
+        live_state._check_filesystem_overrides()
+        self.assertEqual(live_state.get_network_policy()["mode"], "allow_all")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ Uses Python standard library (hashlib, hmac, secrets).
 import hashlib
 import hmac
 import secrets
+import threading
 import time
 import unicodedata
 from typing import Optional, Tuple
@@ -16,6 +17,7 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 KEY_LEN = 32
 PBKDF2_ITERATIONS = 310_000
+MAX_ACTIVE_SESSIONS = 1024
 
 
 def normalize_password(password: str) -> bytes:
@@ -23,6 +25,26 @@ def normalize_password(password: str) -> bytes:
     if not isinstance(password, str):
         raise ValueError("Password must be a string.")
     return unicodedata.normalize("NFKC", password).encode("utf-8")
+
+
+def _derive_key(norm: bytes, salt: bytes, algo: str = "scrypt") -> Tuple[str, bytes]:
+    """Derive a fixed-length key using Scrypt (preferred) or PBKDF2-SHA256 fallback."""
+    if algo == "scrypt":
+        try:
+            derived = hashlib.scrypt(
+                norm,
+                salt=salt,
+                n=SCRYPT_N,
+                r=SCRYPT_R,
+                p=SCRYPT_P,
+                maxmem=64 * 1024 * 1024,
+                dklen=KEY_LEN,
+            )
+            return "scrypt", derived
+        except (AttributeError, ValueError):
+            pass
+    derived = hashlib.pbkdf2_hmac("sha256", norm, salt, PBKDF2_ITERATIONS, dklen=KEY_LEN)
+    return "pbkdf2_sha256", derived
 
 
 def hash_password(password: str, salt: Optional[bytes] = None) -> Tuple[str, str]:
@@ -36,43 +58,26 @@ def hash_password(password: str, salt: Optional[bytes] = None) -> Tuple[str, str
     if salt is None:
         salt = secrets.token_bytes(SALT_BYTES)
 
-    try:
-        derived = hashlib.scrypt(
-            norm,
-            salt=salt,
-            n=SCRYPT_N,
-            r=SCRYPT_R,
-            p=SCRYPT_P,
-            maxmem=64 * 1024 * 1024,
-            dklen=KEY_LEN,
-        )
-    except (AttributeError, ValueError):
-        derived = hashlib.pbkdf2_hmac("sha256", norm, salt, PBKDF2_ITERATIONS, dklen=KEY_LEN)
-
+    _, derived = _derive_key(norm, salt, algo="scrypt")
     return salt.hex(), derived.hex()
 
 
-def verify_password(password: str, salt_hex: str, hash_hex: str) -> bool:
+def verify_password(password: str, salt_hex: str, hash_hex: str, algo: str = "scrypt") -> bool:
     """Constant-time verification of a password against stored salt and hash."""
-    if not password or not salt_hex or not hash_hex:
+    if (
+        not password
+        or not isinstance(password, str)
+        or not salt_hex
+        or not isinstance(salt_hex, str)
+        or not hash_hex
+        or not isinstance(hash_hex, str)
+    ):
         return False
     try:
         norm = normalize_password(password)
         salt = bytes.fromhex(salt_hex)
         expected = bytes.fromhex(hash_hex)
-        try:
-            derived = hashlib.scrypt(
-                norm,
-                salt=salt,
-                n=SCRYPT_N,
-                r=SCRYPT_R,
-                p=SCRYPT_P,
-                maxmem=64 * 1024 * 1024,
-                dklen=KEY_LEN,
-            )
-        except (AttributeError, ValueError):
-            derived = hashlib.pbkdf2_hmac("sha256", norm, salt, PBKDF2_ITERATIONS, dklen=KEY_LEN)
-
+        _, derived = _derive_key(norm, salt, algo=algo or "scrypt")
         return secrets.compare_digest(derived, expected)
     except Exception:
         return False
@@ -85,7 +90,7 @@ def generate_csrf_token() -> str:
 
 def verify_csrf_token(token: Optional[str], expected: str) -> bool:
     """Verify CSRF token using constant-time comparison."""
-    if not token or not expected or not isinstance(token, str):
+    if not token or not expected or not isinstance(token, str) or not isinstance(expected, str):
         return False
     return secrets.compare_digest(token, expected)
 
@@ -93,22 +98,41 @@ def verify_csrf_token(token: Optional[str], expected: str) -> bool:
 class SessionManager:
     """
     Manages signed HttpOnly session cookies.
-    Tokens format: session_id:expires_at:epoch:hmac_signature
-    When the server is locked, the epoch is incremented, immediately
-    invalidating all existing session cookies.
+    Token format: session_id:expires_at:epoch:hmac_signature
+    When the server is locked (or password changed), the epoch is incremented,
+    immediately invalidating all existing session cookies.
     """
 
     def __init__(self, secret_key: Optional[bytes] = None):
         self.secret_key = secret_key or secrets.token_bytes(32)
-        self.active_sessions: set[str] = set()
+        self._lock = threading.RLock()
+        self._active_sessions: dict[str, int] = {}
+
+    @property
+    def active_sessions(self) -> set[str]:
+        """Return snapshot of active session IDs."""
+        with self._lock:
+            return set(self._active_sessions.keys())
+
+    def _prune_expired_locked(self, now: Optional[float] = None) -> None:
+        current = time.time() if now is None else now
+        expired = [sid for sid, exp in self._active_sessions.items() if current > exp]
+        for sid in expired:
+            del self._active_sessions[sid]
+        if len(self._active_sessions) > MAX_ACTIVE_SESSIONS:
+            oldest = sorted(self._active_sessions.items(), key=lambda kv: kv[1])
+            for sid, _ in oldest[: len(self._active_sessions) - MAX_ACTIVE_SESSIONS]:
+                del self._active_sessions[sid]
 
     def create_session(self, epoch: int, max_age: int = 86400 * 7) -> str:
         """Create a signed session token."""
         session_id = secrets.token_urlsafe(24)
-        expires_at = int(time.time()) + max_age
+        expires_at = int(time.time()) + int(max_age)
         payload = f"{session_id}:{expires_at}:{epoch}"
         sig = hmac.new(self.secret_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
-        self.active_sessions.add(session_id)
+        with self._lock:
+            self._prune_expired_locked()
+            self._active_sessions[session_id] = expires_at
         return f"{payload}:{sig}"
 
     def validate_session(self, token: Optional[str], current_epoch: int) -> bool:
@@ -133,25 +157,26 @@ class SessionManager:
         except ValueError:
             return False
 
-        if time.time() > expires_at:
-            self.active_sessions.discard(session_id)
-            return False
+        now = time.time()
+        with self._lock:
+            if now > expires_at:
+                self._active_sessions.pop(session_id, None)
+                return False
 
-        if token_epoch != current_epoch:
-            return False
+            if token_epoch != current_epoch:
+                return False
 
-        if session_id not in self.active_sessions:
-            return False
-
-        return True
+            return session_id in self._active_sessions
 
     def revoke_all(self) -> None:
         """Revoke all active sessions."""
-        self.active_sessions.clear()
+        with self._lock:
+            self._active_sessions.clear()
 
     def revoke_session(self, token: Optional[str]) -> None:
         """Revoke a single session."""
         if token and isinstance(token, str):
             parts = token.split(":")
-            if len(parts) >= 1:
-                self.active_sessions.discard(parts[0])
+            if parts:
+                with self._lock:
+                    self._active_sessions.pop(parts[0], None)
