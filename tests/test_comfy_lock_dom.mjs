@@ -692,6 +692,7 @@ async function runTests() {
       const veil = h.document.getElementById("comfy-lock-veil");
       assert.ok(veil, "Veil must be mounted");
       assert.equal(h.vueApp.inert, true, "Sibling #vue-app must be inert while locked");
+      assert.equal(h.vueApp.style.getPropertyValue("display"), "none", "Sibling #vue-app must be display: none");
       assert.equal(h.vueApp.style.getPropertyValue("visibility"), "hidden", "Sibling #vue-app must be visibility: hidden");
       assert.equal(h.document.getElementById("cvlVeilQueueText").textContent, "Generating: 2 \u2022 Queued: 5");
       assert.equal(h.getGraphStats().graphStopped, 1, "LiteGraph loop should pause while locked");
@@ -776,6 +777,7 @@ async function runTests() {
 
       assert.equal(h.document.getElementById("comfy-lock-veil"), null, "Veil must be removed after smooth fade");
       assert.equal(h.vueApp.inert, false, "Sibling #vue-app inert must be restored");
+      assert.equal(h.vueApp.style.getPropertyValue("display"), "", "Sibling #vue-app display must be restored");
       assert.equal(h.vueApp.style.getPropertyValue("visibility"), "", "Sibling #vue-app visibility must be restored");
       assert.equal(h.getGraphStats().graphStarted, 1, "LiteGraph loop must resume on unlock");
       assert.equal(h.locationState.href, "http://127.0.0.1:8188/", "Unlock MUST NOT reload or navigate!");

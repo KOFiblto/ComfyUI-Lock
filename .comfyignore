@@ -1,0 +1,12 @@
+.git/
+.github/
+.gitignore
+.comfyignore
+tests/
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
+.pytest_cache/
+.vscode/
+.idea/

@@ -1,78 +1,84 @@
-# ComfyUI-Lock
+# 🔒 ComfyUI-Lock
 
-**ComfyUI-Lock** is a screen lock, API gatekeeper, and Remote / LAN Access Policy extension for ComfyUI. Protect your workspace with an instant in-place lock veil (or optional full page unload), restrict remote LAN devices with IP/CIDR rules, and keep background generations running uninterrupted.
-
----
-
-## Features
-
-- **Lock Modes (`lock_mode`)**:
-  - `in_place` *(Default)*: Instant glassmorphic lock overlay without reloading ComfyUI or interrupting your open canvas.
-  - `hard_unload`: Navigates to the standalone `/comfy-lock` page after autosaving the graph, unloading the canvas and V8 heap from memory.
-- **Zero Workflow Data Loss**:
-  Never clears `localStorage` or `sessionStorage`. Unsaved nodes, workflows, and canvas state remain intact.
-- **Session Cookie Authentication**:
-  When locked, ComfyUI API routes (`/prompt`, `/history`, `/view`, etc.) require a valid signed `HttpOnly; SameSite=Lax` session cookie (`comfy_lock_session`). Locking increments the server auth epoch and immediately invalidates all prior sessions.
-- **Remote / LAN Access Policy (Independent Firewall)**:
-  Evaluated before ComfyUI routes and lock checks. Localhost (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`) can **never** be blocked under any rule or mode.
-  - `allow_all` *(Default)*: No remote restrictions.
-  - `block_non_local`: Block all non-loopback IPs.
-  - `whitelist`: Allow only loopback plus configured IPs/CIDRs (e.g. `192.168.1.42`, `192.168.1.0/24`, `100.64.0.0/10`).
-  - `blacklist`: Allow all except configured non-loopback IPs/CIDRs (explicit blacklist always blocks).
-  - **Optional Password Bypass (`allow_remote_password_bypass`, default `false`)**: Lets non-local devices blocked by `block_non_local` or `whitelist` authenticate via `/comfy-lock` with your lock password (never overrides explicit `blacklist`).
-  - **Network Exposure Detection**: Reports whether ComfyUI is listening on LAN (`0.0.0.0`, `::`, etc.) or localhost only (`127.0.0.1`).
-  - **Recent Blocked Log**: In-memory ring buffer (last 50 blocked requests) visible from localhost only.
-- **Seamless Background Generations & WebSockets**:
-  Preserves WebSockets while locked so active GPU generations continue uninterrupted with live queue badges on the lock screen.
-- **Restart Persistence Modes**:
-  - `persist` *(Default)*: Remembers lock state across server restarts.
-  - `always_locked`: Boots locked when a password is set.
-  - `always_unlocked`: Boots unlocked on every start.
-- **Inactivity Auto-Lock**:
-  Automatically locks after a configured idle period (`auto_lock_minutes`, 0–1440).
-- **Live Filesystem Emergency Recovery (No Restart Needed)**:
-  Unlock, reset your password, or reset the network policy directly from the host filesystem.
+**ComfyUI-Lock** is a standalone screen lock, server API gatekeeper, and **Remote / LAN Access Policy firewall** for ComfyUI. Lock your workspace instantaneously without reloading your workflows, control which LAN devices can reach ComfyUI, and keep background GPU generations running uninterrupted.
 
 ---
 
-## Emergency Recovery
+## ✨ Features
 
-### Quick Unlock (Keeps Password)
-- **Windows**: Double-click `EMERGENCY_UNLOCK.bat` in `custom_nodes/ComfyUI-Lock/`.
-- **Linux / macOS**: Run `./emergency_unlock.sh` or `python unlock_cli.py --unlock`.
-- **Sentinel File**: Create `UNLOCK_NOW` in `ComfyUI/user/default/ComfyUI-Lock/`.
+### 🔒 Screen & API Lock
+- **Instant In-Place Lock Veil (`in_place`, Default — Zero Reload)**:
+  Mounts a fullscreen glassmorphic lock overlay and freezes/hides ComfyUI's DOM (`display: none`, `visibility: hidden`, `inert`) without reloading the page or losing unsaved nodes, undo history, or WebSockets. Unlocks back to your exact canvas in <50ms. Includes an active anti-tamper guard that immediately falls back to `/comfy-lock` if the veil is deleted, shrunk, hidden, or tampered with.
+- **Hard Page Unload Mode (`hard_unload`, Optional)**:
+  Navigates to the standalone `/comfy-lock` page so ComfyUI's DOM, `<canvas>`, and JS heap are completely unloaded from browser RAM (DevTools-proof browser lock; reloads ComfyUI on unlock).
+- **Server-Side API Gatekeeper**:
+  When locked, ComfyUI API routes (`/api/*`, `/prompt`, `/history`, `/view`, `/upload`, etc.) require a valid signed `HttpOnly; SameSite=Lax` session cookie (`comfy_lock_session`) backed by scrypt/PBKDF2 password hashing, progressive brute-force rate limiting, and CSRF checks. Locking increments the server auth epoch and invalidates prior sessions immediately.
+- **Uninterrupted Background Generations**:
+  Active GPU prompts and WebSockets keep running smoothly while locked, with live queue counts displayed on the lock screen.
+- **Restart Persistence & Auto-Lock**:
+  Choose `persist`, `always_locked`, or `always_unlocked` across restarts, plus optional inactivity auto-lock (`0–1440` minutes) and multi-tab `BroadcastChannel` sync.
 
-### Reset Password (Wipes Password & Unlocks)
-- **Windows**: Double-click `EMERGENCY_RESET_PASSWORD.bat` in `custom_nodes/ComfyUI-Lock/`.
-- **Linux / macOS**: Run `./emergency_unlock.sh --reset-password` or `python unlock_cli.py --reset-password`.
-- **Sentinel File**: Create `RESET_NOW` (or delete `lock_vault.json`) in `ComfyUI/user/default/ComfyUI-Lock/`.
-
-### Reset Remote / LAN Access Policy
-- Run `python unlock_cli.py --reset-network-policy` (or create `RESET_NETWORK_POLICY_NOW` in `ComfyUI/user/default/ComfyUI-Lock/`).
+### 🛡️ Remote / LAN Access Policy (Independent Firewall)
+Runs ahead of ComfyUI routes and Screen Lock, configurable strictly from **`localhost`** via the **🛡️ LAN / Remote Access** tab:
+- **Safe Default (`allow_all`)**: Does nothing and blocks nothing out of the box.
+- **Localhost Always Allowed**: `127.0.0.1`, `::1`, and `::ffff:127.0.0.1` can **never** be blocked under any mode or rule.
+- **4 Policy Modes**:
+  - `Allow All (Default)`: No remote IP filtering.
+  - `Block All Non-Local`: Rejects every non-loopback IP.
+  - `Whitelist Only`: Allows loopback plus listed IPs/CIDRs (e.g. `192.168.1.42`, `192.168.1.0/24`, `100.64.0.0/10`).
+  - `Blacklist`: Blocks listed non-loopback IPs/CIDRs (explicit blacklist always blocks).
+- **Optional Remote Password Login**: Allow devices blocked by `Block All Non-Local` or `Whitelist Only` (never `Blacklist`) to sign in via `/comfy-lock` using your password cookie.
+- **Network Exposure Banner**: Automatically inspects ComfyUI's `--listen` address and port to show whether your server is reachable on LAN (`0.0.0.0`) or localhost-only (`127.0.0.1`).
+- **Recent Blocked Connections Log**: Local-only view of the last 50 blocked remote requests with 1-click `+ Whitelist` and `Clear`.
 
 ---
 
-## CLI Tool (`unlock_cli.py`)
+## 🚀 Installation
+
+### Option A — ComfyUI Manager / ComfyUI Registry (Recommended)
+Search for **`ComfyUI-Lock`** in ComfyUI Manager, or install via CLI:
+```bash
+comfy node install comfyui-lock
+```
+
+### Option B — Manual Git Clone
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/KOFiblto/ComfyUI-Lock.git
+```
+Restart ComfyUI — no extra packages beyond ComfyUI's built-in `aiohttp` are required.
+
+---
+
+## 🎯 Quick Start
+1. Click **`🔒 Setup Lock`** in the ComfyUI top bar (or open the **`🛡️`** button) to set a password.
+2. Click **`🔒 Lock`** or press **`Ctrl+Shift+L`** to lock instantly.
+3. Open the **`🛡️`** button → **LAN / Remote Access** tab on localhost to check LAN exposure and configure IP/CIDR rules.
+
+> **Security Model Note:** `in_place` mode blocks all server APIs and stops casual/glancing access with zero frontend reload; if you need full browser-RAM/DevTools teardown on an unlocked OS desktop, switch **Lock Behavior** to `Hard Page Unload` (and always use OS lock `Win+L` / `Cmd+Ctrl+Q` for physical machine security).
+
+---
+
+## 🛟 Emergency Recovery (Live — No Restart Required)
+
+If you forget your password or lock yourself out from a remote device, recover directly on the host machine:
+
+- **Quick Unlock (keeps password)**: Double-click `EMERGENCY_UNLOCK.bat` (Windows), run `./emergency_unlock.sh` (Linux/macOS), or create an empty file `UNLOCK_NOW` inside `ComfyUI/user/default/ComfyUI-Lock/`.
+- **Reset Password & Unlock**: Double-click `EMERGENCY_RESET_PASSWORD.bat`, run `./emergency_unlock.sh --reset-password`, or create `RESET_NOW` in `ComfyUI/user/default/ComfyUI-Lock/`.
+- **Reset LAN / Remote Policy**: Run `python unlock_cli.py --reset-network-policy` or create `RESET_NETWORK_POLICY_NOW` in `ComfyUI/user/default/ComfyUI-Lock/`.
 
 ```bash
-# Check lock state, settings, network policy, and exposure
 python unlock_cli.py --status
-
-# Unlock ComfyUI immediately
 python unlock_cli.py --unlock
-
-# Reset password and unlock
 python unlock_cli.py --reset-password
-
-# Reset Remote / LAN Access Policy back to allow_all
 python unlock_cli.py --reset-network-policy
-
-# Set or update password
 python unlock_cli.py --set-password "MyNewPassword"
-
-# Lock ComfyUI
 python unlock_cli.py --lock
-
-# Change restart mode (persist | always_locked | always_unlocked)
 python unlock_cli.py --mode persist
 ```
+
+---
+
+## 📋 Changelog & License
+- See [CHANGELOG.md](./CHANGELOG.md) for release notes.
+- Licensed under the [MIT License](./LICENSE).

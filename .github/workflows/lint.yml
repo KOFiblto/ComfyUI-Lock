@@ -1,0 +1,50 @@
+name: Lint and Syntax Check
+
+on:
+  push:
+    branches: [main, "v*"]
+  pull_request:
+    branches: [main, "v*"]
+
+jobs:
+  lint:
+    name: Python Compileall & JS Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check Python syntax (compileall)
+        run: python -m compileall -q .
+
+      - name: Check Windows cp1252 console print safety
+        run: |
+          python - <<'PY'
+          import pathlib, sys
+          bad = []
+          for p in list(pathlib.Path(".").glob("*.py")) + list(pathlib.Path("backend").glob("*.py")):
+              for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                  if "print(" in line and any(ord(c) > 127 for c in line):
+                      bad.append(f"{p}:{i}: {line.strip()}")
+          if bad:
+              print("Non-ASCII characters in Python print():")
+              for item in bad:
+                  print(" ", item)
+              sys.exit(1)
+          print("All Python print() calls are ASCII-safe.")
+          PY
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check web/js/comfy_lock.js
+          node --check tests/test_comfy_lock_dom.mjs

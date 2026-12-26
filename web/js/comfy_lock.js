@@ -468,6 +468,28 @@ import { app } from "../../../scripts/app.js";
         if (Number.isFinite(opacity) && opacity < 0.9) {
           return true;
         }
+        if (style.zIndex && style.zIndex !== "auto") {
+          const z = parseInt(style.zIndex, 10);
+          if (Number.isFinite(z) && z < 1000000) {
+            return true;
+          }
+        }
+      }
+    }
+    if (
+      typeof targetVeil.getBoundingClientRect === "function" &&
+      window.innerWidth > 0 &&
+      window.innerHeight > 0
+    ) {
+      const rect = targetVeil.getBoundingClientRect();
+      if (
+        rect &&
+        (rect.width < window.innerWidth - 2 ||
+          rect.height < window.innerHeight - 2 ||
+          rect.left > 2 ||
+          rect.top > 2)
+      ) {
+        return true;
       }
     }
     if (targetVeil.style) {
@@ -511,7 +533,7 @@ import { app } from "../../../scripts/app.js";
             hardUnloadRedirect();
             return;
           }
-          if (sibling.style?.visibility !== "hidden") {
+          if (sibling.style?.display !== "none" || sibling.style?.visibility !== "hidden") {
             hardUnloadRedirect();
             return;
           }
@@ -543,6 +565,8 @@ import { app } from "../../../scripts/app.js";
       frozenSiblings.set(child, {
         hadInertAttr: child.hasAttribute("inert"),
         inertProp: Boolean(child.inert),
+        displayValue: child.style ? child.style.getPropertyValue("display") : "",
+        displayPriority: child.style ? child.style.getPropertyPriority("display") : "",
         visibilityValue: child.style ? child.style.getPropertyValue("visibility") : "",
         visibilityPriority: child.style ? child.style.getPropertyPriority("visibility") : "",
         hadAriaHidden: child.hasAttribute("aria-hidden"),
@@ -553,6 +577,7 @@ import { app } from "../../../scripts/app.js";
       child.setAttribute("inert", "");
       child.setAttribute("aria-hidden", "true");
       if (child.style && typeof child.style.setProperty === "function") {
+        child.style.setProperty("display", "none", "important");
         child.style.setProperty("visibility", "hidden", "important");
       }
     }
@@ -571,6 +596,11 @@ import { app } from "../../../scripts/app.js";
           child.removeAttribute("aria-hidden");
         }
         if (child.style) {
+          if (snap.displayValue) {
+            child.style.setProperty("display", snap.displayValue, snap.displayPriority || "");
+          } else {
+            child.style.removeProperty("display");
+          }
           if (snap.visibilityValue) {
             child.style.setProperty("visibility", snap.visibilityValue, snap.visibilityPriority || "");
           } else {

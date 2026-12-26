@@ -1,18 +1,25 @@
 [project]
 name = "comfyui-lock"
-description = "ComfyUI-Lock: Screen & API lock with instant in-place veil, optional hard unload, Remote/LAN Access Policy firewall, session-cookie auth, and local filesystem recovery."
-version = "1.1.0"
+description = "Screen lock, API gatekeeper, and Remote/LAN Access Policy firewall for ComfyUI: instant zero-reload lock veil, optional hard page unload, IP/CIDR allowlist & blocklist, session-cookie auth, and live emergency CLI recovery."
+version = "1.0.0"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.8.0",
 ]
+classifiers = [
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+]
 
 [project.urls]
-Repository = "https://github.com/ComfyUI-Lock/ComfyUI-Lock"
+Repository = "https://github.com/KOFiblto/ComfyUI-Lock"
+"Bug Tracker" = "https://github.com/KOFiblto/ComfyUI-Lock/issues"
+Documentation = "https://github.com/KOFiblto/ComfyUI-Lock#readme"
 
 [tool.comfy]
-PublisherId = "comfyui-lock"
-DisplayName = "ComfyUI-Lock (Screen, API Lock & LAN Policy)"
-Icon = ""
+PublisherId = "kofiblto"
+DisplayName = "ComfyUI-Lock"
+Icon = "https://raw.githubusercontent.com/KOFiblto/ComfyUI-Lock/main/web/logo.png"
+requires-comfyui = ">=0.3.0"
