@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Tuple, Union
 
-from .crypto import (
+from .auth_utils import (
     SessionManager,
     generate_csrf_token,
     hash_password,
@@ -33,6 +33,7 @@ IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 VALID_RESTART_MODES = ("persist", "always_locked", "always_unlocked")
 VALID_LOCK_MODES = ("in_place", "hard_unload")
 VALID_NETWORK_MODES = ("allow_all", "block_non_local", "whitelist", "blacklist")
+VALID_PRIVATE_MASK_STYLES = ("opaque", "blur")
 
 MAX_POLICY_ENTRIES = 500
 MAX_RECENT_BLOCKED = 50
@@ -42,6 +43,25 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "lock_mode": "in_place",        # "in_place" | "hard_unload"
     "auto_lock_minutes": 0,         # 0 = disabled, >0 = minutes of inactivity before auto-lock
 }
+
+DEFAULT_PRIVATE_SETTINGS: Dict[str, Any] = {
+    "hide_media": True,
+    "hide_text": True,
+    "hide_node_titles": True,
+    "mask_style": "opaque",             # "opaque" | "blur"
+    "require_password_to_exit": True,
+    "mask_backend_media": True,
+    "persist_across_restart": False,
+}
+
+_PRIVATE_BOOL_KEYS = (
+    "hide_media",
+    "hide_text",
+    "hide_node_titles",
+    "require_password_to_exit",
+    "mask_backend_media",
+    "persist_across_restart",
+)
 
 DEFAULT_NETWORK_POLICY: Dict[str, Any] = {
     "mode": "allow_all",                    # "allow_all" | "block_non_local" | "whitelist" | "blacklist"
@@ -278,42 +298,35 @@ def evaluate_network_policy(
 
 
 def _detect_local_lan_ips() -> List[str]:
-    """Detect non-loopback local LAN IPv4 addresses without blocking network calls."""
+    """Detect non-loopback local LAN IPv4 addresses via hostname enumeration."""
     found: set[str] = set()
-
-    # Fast local routing-table lookup (no packets sent, no DNS query)
-    for target in ("10.255.255.255", "192.0.2.1"):
-        sock = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(0.05)
-            sock.connect((target, 1))
-            ip_str = sock.getsockname()[0]
-            addr = normalize_ip(ip_str)
-            if isinstance(addr, ipaddress.IPv4Address) and not addr.is_loopback and not addr.is_unspecified:
-                if not addr.is_link_local:
-                    found.add(str(addr))
-        except OSError:
-            pass
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
 
     try:
         hostname = socket.gethostname()
         for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
             ip_str = info[4][0]
             addr = normalize_ip(ip_str)
-            if isinstance(addr, ipaddress.IPv4Address) and not addr.is_loopback and not addr.is_unspecified:
-                if not addr.is_link_local:
-                    found.add(str(addr))
+            if (
+                isinstance(addr, ipaddress.IPv4Address)
+                and not addr.is_loopback
+                and not addr.is_unspecified
+                and not addr.is_link_local
+            ):
+                found.add(str(addr))
     except OSError:
         pass
 
-    return sorted(found)
+    def _sort_key(ip_text: str) -> Tuple[int, str]:
+        addr = ipaddress.IPv4Address(ip_text)
+        if addr.is_private:
+            if ip_text.startswith("192.168."):
+                return (0, ip_text)
+            if ip_text.startswith("10."):
+                return (1, ip_text)
+            return (2, ip_text)
+        return (3, ip_text)
+
+    return sorted(found, key=_sort_key)
 
 
 def _is_listen_address_exposed(listen_address: str) -> bool:
@@ -485,6 +498,20 @@ def _sanitize_settings(raw: Any) -> Dict[str, Any]:
     return result
 
 
+def _sanitize_private_settings(raw: Any) -> Dict[str, Any]:
+    """Validate and merge Private Mode settings from disk safely."""
+    result = dict(DEFAULT_PRIVATE_SETTINGS)
+    if not isinstance(raw, dict):
+        return result
+    for key in _PRIVATE_BOOL_KEYS:
+        if isinstance(raw.get(key), bool):
+            result[key] = raw[key]
+    mask_style = raw.get("mask_style")
+    if isinstance(mask_style, str) and mask_style in VALID_PRIVATE_MASK_STYLES:
+        result["mask_style"] = mask_style
+    return result
+
+
 def _sanitize_network_policy(raw: Any) -> Dict[str, Any]:
     """Validate and normalize a network policy dict loaded from disk."""
     result = {
@@ -565,7 +592,9 @@ class VaultLockState:
         self._pending_lock_until = 0.0
 
         self.is_locked = False
+        self.is_private = False
         self.settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
+        self.private_settings: Dict[str, Any] = dict(DEFAULT_PRIVATE_SETTINGS)
         self.network_policy: Dict[str, Any] = _sanitize_network_policy(DEFAULT_NETWORK_POLICY)
         self._compiled_whitelist: List[IPNetwork] = []
         self._compiled_blacklist: List[IPNetwork] = []
@@ -806,6 +835,99 @@ class VaultLockState:
             return dict(self.settings)
 
     # ------------------------------------------------------------------
+    # Private Mode (shares the single ComfyUI-Lock password)
+    # ------------------------------------------------------------------
+
+    def get_private_settings(self) -> Dict[str, Any]:
+        """Return a copy of the current Private Mode settings."""
+        with self._lock:
+            return dict(self.private_settings)
+
+    def update_private_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate and atomically persist Private Mode settings."""
+        if not isinstance(updates, dict):
+            raise ValueError("private_settings must be a JSON object.")
+
+        with self._lock:
+            updated = dict(self.private_settings)
+
+            for key in _PRIVATE_BOOL_KEYS:
+                if key in updates:
+                    val = updates[key]
+                    if not isinstance(val, bool):
+                        raise ValueError(f"'{key}' must be a boolean.")
+                    updated[key] = val
+
+            if "mask_style" in updates:
+                style = updates["mask_style"]
+                if not isinstance(style, str) or style not in VALID_PRIVATE_MASK_STYLES:
+                    raise ValueError(
+                        f"Invalid mask_style '{style}'. Must be one of: {', '.join(VALID_PRIVATE_MASK_STYLES)}."
+                    )
+                updated["mask_style"] = style
+
+            self.private_settings = updated
+            self._save_state()
+            return dict(self.private_settings)
+
+    def set_private_mode(self, enabled: bool) -> Dict[str, Any]:
+        """Enable or disable Private Mode immediately and persist state."""
+        with self._lock:
+            self.is_private = bool(enabled)
+            self._save_state()
+            return self.get_public_status()
+
+    async def verify_shared_password(self, password: str) -> None:
+        """
+        Verify the shared ComfyUI-Lock password using the same lock vault,
+        asyncio serialization, and progressive rate-limiter as Screen Lock.
+        """
+        async with self._auth_lock:
+            with self._lock:
+                rem = self.get_remaining_lockout()
+                if rem > 0:
+                    raise TimeoutError(f"Too many failed attempts. Locked out for {int(rem) + 1}s.")
+
+                if not self.has_password():
+                    return
+
+                try:
+                    with open(self.vault_path, "r", encoding="utf-8") as fh:
+                        vault = json.load(fh)
+                    salt_hex = vault.get("salt", "")
+                    hash_hex = vault.get("hash", "")
+                    algo = vault.get("algo", "scrypt")
+                except Exception as exc:
+                    raise PermissionError("Failed to read password vault.") from exc
+
+            valid = await asyncio.to_thread(verify_password, password, salt_hex, hash_hex, algo)
+            with self._lock:
+                if not valid:
+                    self.failed_attempts += 1
+                    backoff = self._compute_backoff(self.failed_attempts)
+                    if backoff > 0:
+                        self.lockout_until = time.time() + backoff
+                    rem = self.get_remaining_lockout()
+                    msg = f"Invalid password. Locked out for {int(rem) + 1}s." if rem > 0 else "Invalid password."
+                    raise PermissionError(msg)
+
+                self.failed_attempts = 0
+                self.lockout_until = 0.0
+                self._last_activity = time.time()
+                self._save_state()
+
+    async def exit_private_mode_with_password(self, password: str) -> Dict[str, Any]:
+        """Exit Private Mode, verifying the shared password when required."""
+        with self._lock:
+            require_pw = bool(self.private_settings.get("require_password_to_exit", True))
+            has_pw = self.has_password()
+
+        if require_pw and has_pw:
+            await self.verify_shared_password(password)
+
+        return self.set_private_mode(False)
+
+    # ------------------------------------------------------------------
     # Remote / LAN Access Policy
     # ------------------------------------------------------------------
 
@@ -983,12 +1105,31 @@ class VaultLockState:
                     except OSError:
                         pass
                 self.is_locked = False
+                self.is_private = False
                 self._pending_lock_until = 0.0
                 self.failed_attempts = 0
                 self.lockout_until = 0.0
                 self.auth_epoch += 1
                 self.session_manager.revoke_all()
                 self._save_state()
+
+            private_off_sentinel = os.path.join(self.user_dir, "PRIVATE_OFF_NOW")
+            if os.path.isfile(private_off_sentinel):
+                try:
+                    os.remove(private_off_sentinel)
+                except OSError:
+                    pass
+                changed = False
+                if self.is_private:
+                    logger.info("[ComfyUI-Lock] Emergency PRIVATE_OFF_NOW file detected. Disabling Private Mode.")
+                    self.is_private = False
+                    changed = True
+                if self.failed_attempts or self.lockout_until:
+                    self.failed_attempts = 0
+                    self.lockout_until = 0.0
+                    changed = True
+                if changed:
+                    self._save_state()
 
             reset_net_sentinel = os.path.join(self.user_dir, "RESET_NETWORK_POLICY_NOW")
             if os.path.isfile(reset_net_sentinel):
@@ -1019,6 +1160,9 @@ class VaultLockState:
             return {
                 "locked": self.is_locked,
                 "is_locked": self.is_locked,
+                "is_private": self.is_private,
+                "private_mode": self.is_private,
+                "private_settings": dict(self.private_settings),
                 "configured": configured,
                 "has_password": configured,
                 "restart_mode": settings_copy["restart_mode"],
@@ -1031,20 +1175,24 @@ class VaultLockState:
             }
 
     def _load_vault_and_state(self) -> None:
-        """Load settings, network policy, and initial lock status based on restart_mode."""
+        """Load settings, network policy, Private Mode, and initial lock status based on restart_mode."""
         with self._lock:
             was_locked = False
+            was_private = False
             if os.path.isfile(self.state_path):
                 try:
                     with open(self.state_path, "r", encoding="utf-8") as fh:
                         saved = json.load(fh)
                     if isinstance(saved, dict):
                         self.settings = _sanitize_settings(saved.get("settings"))
+                        self.private_settings = _sanitize_private_settings(saved.get("private_settings"))
                         self.network_policy = _sanitize_network_policy(saved.get("network_policy"))
                         was_locked = bool(saved.get("is_locked", False))
+                        was_private = bool(saved.get("is_private", False))
                 except Exception as exc:
                     logger.warning("[ComfyUI-Lock] Failed to read lock_state.json, using defaults: %s", exc)
                     was_locked = False
+                    was_private = False
 
             self._recompile_network_lists_locked()
 
@@ -1060,14 +1208,21 @@ class VaultLockState:
             else:
                 self.is_locked = was_locked
 
+            if self.private_settings.get("persist_across_restart", False):
+                self.is_private = was_private
+            else:
+                self.is_private = False
+
             self._save_state()
 
     def _save_state(self) -> None:
-        """Persist current state and network policy to lock_state.json atomically."""
+        """Persist current state, Private Mode, and network policy to lock_state.json atomically."""
         with self._lock:
             data = {
                 "is_locked": self.is_locked,
+                "is_private": self.is_private,
                 "settings": dict(self.settings),
+                "private_settings": dict(self.private_settings),
                 "network_policy": self.get_network_policy(),
                 "last_updated": int(time.time()),
             }
@@ -1097,6 +1252,9 @@ class VaultLockState:
                         "Option 3: Reset Remote / LAN Access Policy\n"
                         "  - Run: python unlock_cli.py --reset-network-policy\n"
                         "  - Or create an empty file named RESET_NETWORK_POLICY_NOW in this folder.\n\n"
+                        "Option 4: Disable Private Mode\n"
+                        "  - Run: python unlock_cli.py --private-off\n"
+                        "  - Or create an empty file named PRIVATE_OFF_NOW in this folder.\n\n"
                         "These take effect immediately without restarting ComfyUI.\n"
                     )
             except OSError:

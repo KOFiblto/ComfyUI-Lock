@@ -1,5 +1,5 @@
 """
-Cryptographic utilities for ComfyUI-Lock.
+Authentication, password hashing, and session utilities for ComfyUI-Lock.
 Uses Python standard library (hashlib, hmac, secrets).
 """
 

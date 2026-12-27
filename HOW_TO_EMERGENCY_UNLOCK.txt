@@ -39,6 +39,16 @@ OPTION B: Full Password Reset & Instant Unlock
      `ComfyUI/user/default/ComfyUI-Lock/` or `custom_nodes/ComfyUI-Lock/`.
 
 -----------------------------------------------------------------------
+OPTION C: Disable Private Mode Immediately
+-----------------------------------------------------------------------
+1. Terminal / CLI:
+   Run `python unlock_cli.py --private-off`.
+
+2. File Explorer / Finder (Zero-Script Method):
+   - Create an empty file named `PRIVATE_OFF_NOW` inside
+     `ComfyUI/user/default/ComfyUI-Lock/`.
+
+-----------------------------------------------------------------------
 NOTE: You do NOT need to stop or restart ComfyUI!
 The running ComfyUI server checks for these file changes in real time
 and will automatically unlock your browser tab within 1-2 seconds.

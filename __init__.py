@@ -6,7 +6,7 @@ Screen, API lock, and Remote / LAN Access Policy extension for ComfyUI.
 import logging
 from typing import Any, Dict, Optional
 
-from .backend.middleware import install_middleware_on_app
+from .backend.middleware import install_middleware_on_app, install_private_ws_gate
 from .backend.routes import register_vaultlock_routes
 from .backend.state import VaultLockState
 
@@ -36,6 +36,7 @@ def _setup_prompt_server() -> None:
 
         state = get_lock_state()
         install_middleware_on_app(prompt_server.app, state, prompt_server=prompt_server)
+        install_private_ws_gate(prompt_server, state)
         register_vaultlock_routes(prompt_server.routes, state, prompt_server=prompt_server)
 
         status_label = "LOCKED" if state.is_locked else "UNLOCKED"

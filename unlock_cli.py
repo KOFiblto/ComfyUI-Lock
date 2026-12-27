@@ -6,6 +6,7 @@ Works on Windows, Linux, and macOS while ComfyUI is running (live unlock) or sto
 Usage examples:
   python unlock_cli.py --status
   python unlock_cli.py --unlock
+  python unlock_cli.py --private-off
   python unlock_cli.py --reset-password
   python unlock_cli.py --reset-network-policy
   python unlock_cli.py --set-password "MyStrongPassword"
@@ -22,7 +23,7 @@ SCRIPT_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from backend.crypto import hash_password
+from backend.auth_utils import hash_password
 from backend.state import (
     VALID_RESTART_MODES,
     VaultLockState,
@@ -51,6 +52,18 @@ def perform_cli_unlock(user_dir: Optional[str] = None) -> VaultLockState:
     state.auth_epoch += 1
     state._save_state()
     _write_sentinel(target_dir, "UNLOCK_NOW", "unlock\n")
+    return state
+
+
+def perform_cli_private_off(user_dir: Optional[str] = None) -> VaultLockState:
+    """Disable Private Mode immediately on disk and place PRIVATE_OFF_NOW trigger."""
+    target_dir = resolve_user_data_dir(user_dir)
+    state = VaultLockState(user_dir=target_dir)
+    state.is_private = False
+    state.failed_attempts = 0
+    state.lockout_until = 0.0
+    state._save_state()
+    _write_sentinel(target_dir, "PRIVATE_OFF_NOW", "private_off\n")
     return state
 
 
@@ -103,6 +116,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--user-dir", default=None, help="Custom user data directory.")
     parser.add_argument("--status", action="store_true", help="Show current lock and network policy status.")
     parser.add_argument("--unlock", action="store_true", help="Unlock ComfyUI immediately.")
+    parser.add_argument("--private-off", action="store_true", help="Disable Private Mode immediately.")
     parser.add_argument("--reset-password", action="store_true", help="Unlock and clear password.")
     parser.add_argument(
         "--reset-network-policy",
@@ -118,6 +132,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not any([
         args.status,
         args.unlock,
+        args.private_off,
         args.reset_password,
         args.reset_network_policy,
         args.set_password,
@@ -148,6 +163,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"[ComfyUI-Lock CLI] ERROR: {exc}", file=sys.stderr)
             return 1
 
+    if args.private_off:
+        state = perform_cli_private_off(args.user_dir)
+        print("[ComfyUI-Lock CLI] SUCCESS: Private Mode is now OFF.")
+        print(f"  Data Directory : {state.user_dir}")
+        if not args.status and not args.unlock and not args.lock and not args.mode and args.set_password is None:
+            return 0
+
     if args.unlock:
         state = perform_cli_unlock(args.user_dir)
         print("[ComfyUI-Lock CLI] SUCCESS: ComfyUI is now UNLOCKED.")
@@ -177,6 +199,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("==============================================================")
         print(f"  Data Directory   : {state.user_dir}")
         print(f"  Lock State       : {'LOCKED' if status['locked'] else 'UNLOCKED'}")
+        print(f"  Private Mode     : {'ON' if status['is_private'] else 'OFF'}")
         print(f"  Password Set     : {'Yes' if status['configured'] else 'No'}")
         print(f"  Failed Attempts  : {status['failed_attempts']}")
         print(f"  Lockout Remaining: {status['lockout_remaining']}s")

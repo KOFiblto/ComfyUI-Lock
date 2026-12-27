@@ -31,6 +31,19 @@ Runs ahead of ComfyUI routes and Screen Lock, configurable strictly from **`loca
 - **Network Exposure Banner**: Automatically inspects ComfyUI's `--listen` address and port to show whether your server is reachable on LAN (`0.0.0.0`) or localhost-only (`127.0.0.1`).
 - **Recent Blocked Connections Log**: Local-only view of the last 50 blocked remote requests with 1-click `+ Whitelist` and `Clear`.
 
+### 👁️ Private Mode (4-Tier Masking — Shared Password)
+Mask sensitive images, live latent previews, prompts, model names, and node titles **without locking out ComfyUI or pausing your workflow**:
+- **Instant Toggle (`Ctrl+Shift+P` or Topbar `Private` button)**: Turn Private Mode ON instantly with zero reload.
+- **Uses the Same Shared Password**: Exiting Private Mode (or modifying its settings while active) verifies your existing `ComfyUI-Lock` password with the same progressive rate limiter.
+- **4-Tier Masking**:
+  1. **CSS Overlay Masking**: Hides media, live latent docks (native & SaturnNodes), Assets/Queue thumbnails, preset/LoRA grids, prompt inputs, dropdown overlays, workflow tabs, filenames, toasts, and Nodes 2.0 node titles (supports `Opaque` or `Blur`).
+  2. **Classic LiteGraph Canvas Masking**: Non-mutating `try/finally` mask draws hatched placeholders over `node.imgs` and masks string/combo widget text and node titles while preserving wires, sockets, and geometry.
+  3. **Tooltip & Title Scrubbing**: Removes native `title` tooltips via `WeakMap` + `MutationObserver` and sets `document.title` to `ComfyUI — Private Mode` while active.
+  4. **Backend Media, Metadata & WebSocket Gate**: Serves a 1x1 dark placeholder PNG for `/view`, `/api/view`, `/api/assets/*/content`, and SaturnNodes preview routes; redacts `/view_metadata/*`, `/api/view_metadata/*`, and `/saturnnodes/get_image_prompt`; and silently drops binary `PREVIEW_IMAGE` (1) / `PREVIEW_IMAGE_WITH_METADATA` (4) WebSocket frames while keeping JSON progress events alive.
+- **Zero-Reload Exit**: Restores styles, `document.title`, `WeakMap` tooltips, redraws the canvas, and soft-busts visible masked image URLs (`_cvl_r=<ts>`) immediately.
+- **Precedence**: Full Screen Lock always takes precedence over Private Mode; unlocking restores your prior Private Mode state.
+- **Emergency Exit**: Run `python unlock_cli.py --private-off` or create an empty `PRIVATE_OFF_NOW` file in `ComfyUI/user/default/ComfyUI-Lock/`.
+
 ---
 
 ## 🚀 Installation
@@ -54,6 +67,7 @@ Restart ComfyUI — no extra packages beyond ComfyUI's built-in `aiohttp` are re
 1. Click **`🔒 Setup Lock`** in the ComfyUI top bar (or open the **`🛡️`** button) to set a password.
 2. Click **`🔒 Lock`** or press **`Ctrl+Shift+L`** to lock instantly.
 3. Open the **`🛡️`** button → **LAN / Remote Access** tab on localhost to check LAN exposure and configure IP/CIDR rules.
+4. Click **`Private`** or press **`Ctrl+Shift+P`** to toggle Private Mode instantly; configure it in the **Private Mode** tab.
 
 > **Security Model Note:** `in_place` mode blocks all server APIs and stops casual/glancing access with zero frontend reload; if you need full browser-RAM/DevTools teardown on an unlocked OS desktop, switch **Lock Behavior** to `Hard Page Unload` (and always use OS lock `Win+L` / `Cmd+Ctrl+Q` for physical machine security).
 
@@ -66,10 +80,12 @@ If you forget your password or lock yourself out from a remote device, recover d
 - **Quick Unlock (keeps password)**: Double-click `EMERGENCY_UNLOCK.bat` (Windows), run `./emergency_unlock.sh` (Linux/macOS), or create an empty file `UNLOCK_NOW` inside `ComfyUI/user/default/ComfyUI-Lock/`.
 - **Reset Password & Unlock**: Double-click `EMERGENCY_RESET_PASSWORD.bat`, run `./emergency_unlock.sh --reset-password`, or create `RESET_NOW` in `ComfyUI/user/default/ComfyUI-Lock/`.
 - **Reset LAN / Remote Policy**: Run `python unlock_cli.py --reset-network-policy` or create `RESET_NETWORK_POLICY_NOW` in `ComfyUI/user/default/ComfyUI-Lock/`.
+- **Disable Private Mode**: Run `python unlock_cli.py --private-off` or create `PRIVATE_OFF_NOW` in `ComfyUI/user/default/ComfyUI-Lock/`.
 
 ```bash
 python unlock_cli.py --status
 python unlock_cli.py --unlock
+python unlock_cli.py --private-off
 python unlock_cli.py --reset-password
 python unlock_cli.py --reset-network-policy
 python unlock_cli.py --set-password "MyNewPassword"

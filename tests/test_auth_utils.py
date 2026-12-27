@@ -1,5 +1,5 @@
 """
-Unit tests for backend/crypto.py:
+Unit tests for backend/auth_utils.py:
 - Scrypt password hashing and constant-time verification
 - SessionManager signed token creation, validation, expiration, and epoch invalidation
 - CSRF token generation and constant-time verification
@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from backend.crypto import (
+from backend.auth_utils import (
     SessionManager,
     generate_csrf_token,
     hash_password,
@@ -22,7 +22,7 @@ from backend.crypto import (
 )
 
 
-class TestCryptoEngine(unittest.TestCase):
+class TestAuthUtils(unittest.TestCase):
     def test_normalize_password(self):
         b1 = normalize_password("pass123")
         self.assertIsInstance(b1, bytes)

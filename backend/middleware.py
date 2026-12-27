@@ -4,8 +4,11 @@ Intercepts requests at index 0 of the middleware chain:
   1. Emergency filesystem recovery sentinels (debounced).
   2. Remote / LAN Access Policy (independent firewall; loopback NEVER blocked).
   3. Lock screen & session-cookie API gatekeeper (preserves WebSockets & background jobs).
+  4. Private Mode backend media/metadata redaction & WebSocket binary preview gate.
 """
 
+import base64
+import functools
 import logging
 import posixpath
 import urllib.parse
@@ -17,6 +20,29 @@ from .lock_page import render_lock_page_html, render_remote_blocked_html
 from .state import VaultLockState, get_client_ip_str, is_loopback_ip
 
 logger = logging.getLogger("ComfyUI-Lock")
+
+# Pre-baked 1x1 dark neutral (#16181f) PNG decoded once at module load (no Pillow required)
+_PRIVATE_PLACEHOLDER_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQk5AHAACVAE4UmWyOAAAAAElFTkSuQmCC"
+)
+
+_PRIVATE_MEDIA_EXACT_PATHS = (
+    "/view",
+    "/api/view",
+    "/saturnnodes/folder_lora_loader/get_preview",
+    "/saturnnodes/character_presets/get_preview",
+)
+
+_PRIVATE_METADATA_EXACT_PATHS = (
+    "/saturnnodes/get_image_prompt",
+)
+
+_PRIVATE_METADATA_PREFIXES = (
+    "/view_metadata",
+    "/api/view_metadata",
+)
+
+_WS_PREVIEW_EVENT_TYPES = (1, 4)  # PREVIEW_IMAGE, PREVIEW_IMAGE_WITH_METADATA
 
 ALLOWED_UNAUTHENTICATED_PREFIXES = (
     "/comfy-lock",
@@ -78,6 +104,50 @@ def normalize_request_path(raw_path: str) -> str:
 def _path_matches_prefix(norm_path: str, prefix: str) -> bool:
     """Match an exact path or path segment prefix (avoids matching /comfy-lock-evil)."""
     return norm_path == prefix or norm_path.startswith(prefix + "/")
+
+
+def _is_private_media_path(norm_path: str) -> bool:
+    """Return True if norm_path serves image/preview/asset media bytes."""
+    if norm_path in _PRIVATE_MEDIA_EXACT_PATHS:
+        return True
+    if norm_path.startswith("/api/assets/") and norm_path.endswith("/content"):
+        return True
+    return False
+
+
+def _is_private_metadata_path(norm_path: str) -> bool:
+    """Return True if norm_path exposes image/model prompt metadata."""
+    if norm_path in _PRIVATE_METADATA_EXACT_PATHS:
+        return True
+    return any(_path_matches_prefix(norm_path, p) for p in _PRIVATE_METADATA_PREFIXES)
+
+
+def _private_mode_masks_backend(state: VaultLockState) -> bool:
+    return bool(state.is_private and state.private_settings.get("mask_backend_media", True))
+
+
+def _maybe_private_mode_response(state: VaultLockState, norm_path: str) -> Optional[web.Response]:
+    """Return a redacted response when Private Mode backend masking is active."""
+    if not _private_mode_masks_backend(state):
+        return None
+    if _is_private_media_path(norm_path):
+        return web.Response(
+            body=_PRIVATE_PLACEHOLDER_PNG,
+            status=200,
+            content_type="image/png",
+            headers={
+                **NO_STORE_HEADERS,
+                "X-Content-Type-Options": "nosniff",
+                "X-ComfyLock-Private-Masked": "1",
+            },
+        )
+    if _is_private_metadata_path(norm_path):
+        return web.json_response(
+            {"redacted": True, "private_mode": True},
+            status=200,
+            headers=NO_STORE_HEADERS,
+        )
+    return None
 
 
 def _is_websocket_request(request: web.Request, norm_path: str) -> bool:
@@ -245,11 +315,17 @@ def create_vaultlock_middleware(state: VaultLockState, prompt_server: Optional[A
             just_locked = state.check_inactivity_timeout()
             if not just_locked:
                 state.record_activity()
+                private_resp = _maybe_private_mode_response(state, norm_path)
+                if private_resp is not None:
+                    return private_resp
                 return await handler(request)
 
         # 6. Server is locked: check if THIS browser session is authenticated
         if is_authenticated:
             state.record_activity()
+            private_resp = _maybe_private_mode_response(state, norm_path)
+            if private_resp is not None:
+                return private_resp
             return await handler(request)
 
         # 7. Unauthenticated request while locked:
@@ -287,6 +363,38 @@ def create_vaultlock_middleware(state: VaultLockState, prompt_server: Optional[A
         )
 
     return vaultlock_middleware
+
+
+def install_private_ws_gate(prompt_server: Any, state: VaultLockState) -> None:
+    """
+    Idempotently wrap PromptServer binary preview senders so PREVIEW_IMAGE (1)
+    and PREVIEW_IMAGE_WITH_METADATA (4) frames are dropped silently while Private Mode
+    backend media masking is active. JSON progress/status/execution frames pass through.
+    """
+    if prompt_server is None:
+        return
+
+    orig_send_bytes = getattr(prompt_server, "send_bytes", None)
+    if callable(orig_send_bytes) and not getattr(orig_send_bytes, "__comfy_lock_private_ws_gate__", False):
+        @functools.wraps(orig_send_bytes)
+        async def _gated_send_bytes(event, data, sid=None):
+            if _private_mode_masks_backend(state) and event in _WS_PREVIEW_EVENT_TYPES:
+                return
+            return await orig_send_bytes(event, data, sid=sid)
+
+        setattr(_gated_send_bytes, "__comfy_lock_private_ws_gate__", True)
+        prompt_server.send_bytes = _gated_send_bytes
+
+    orig_send_img_meta = getattr(prompt_server, "send_image_with_metadata", None)
+    if callable(orig_send_img_meta) and not getattr(orig_send_img_meta, "__comfy_lock_private_ws_gate__", False):
+        @functools.wraps(orig_send_img_meta)
+        async def _gated_send_image_with_metadata(image_data, metadata=None, sid=None):
+            if _private_mode_masks_backend(state):
+                return
+            return await orig_send_img_meta(image_data, metadata=metadata, sid=sid)
+
+        setattr(_gated_send_image_with_metadata, "__comfy_lock_private_ws_gate__", True)
+        prompt_server.send_image_with_metadata = _gated_send_image_with_metadata
 
 
 def install_middleware_on_app(

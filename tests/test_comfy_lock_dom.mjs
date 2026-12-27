@@ -6,13 +6,20 @@ import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.resolve(__dirname, "..", "web", "js", "comfy_lock.js");
+const PRIVATE_SCRIPT_PATH = path.resolve(__dirname, "..", "web", "js", "private_mode.js");
 const source = fs.readFileSync(SCRIPT_PATH, "utf8");
+const privateSource = fs.readFileSync(PRIVATE_SCRIPT_PATH, "utf8");
 
 // ---------------------------------------------------------------------------
 // 1. Static XSS / Dangerous API Audit
 // ---------------------------------------------------------------------------
-for (const forbidden of [".innerHTML", ".outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function("]) {
-  assert.equal(source.includes(forbidden), false, `Forbidden sink found in comfy_lock.js: ${forbidden}`);
+for (const [name, src] of [
+  ["comfy_lock.js", source],
+  ["private_mode.js", privateSource],
+]) {
+  for (const forbidden of [".innerHTML", ".outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function("]) {
+    assert.equal(src.includes(forbidden), false, `Forbidden sink found in ${name}: ${forbidden}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -343,6 +350,9 @@ class MockNode {
   _matches(selector) {
     if (selector.startsWith("#")) return this.id === selector.slice(1);
     if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
+    if (selector.startsWith("[") && selector.endsWith("]")) {
+      return this.hasAttribute(selector.slice(1, -1));
+    }
     return this.tagName === selector.toUpperCase();
   }
   querySelectorAll(selector) {
@@ -378,7 +388,26 @@ function createHarness(fetchImpl) {
   vueApp.appendChild(actionBar);
   body.appendChild(vueApp);
 
+  const bcInstances = [];
+  class MockBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      bcInstances.push(this);
+    }
+    postMessage(data) {
+      for (const inst of bcInstances) {
+        if (inst !== this && inst.name === this.name && typeof inst.onmessage === "function") {
+          inst.onmessage({ data });
+        }
+      }
+    }
+    close() {}
+  }
+
   const document = {
+    documentElement: docRoot,
+    title: "ComfyUI",
     head,
     body,
     activeElement: null,
@@ -511,6 +540,9 @@ function createHarness(fetchImpl) {
     app,
     HTMLElement: MockNode,
     MutationObserver: MockMutationObserver,
+    BroadcastChannel: MockBroadcastChannel,
+    WeakMap,
+    encodeURIComponent,
     localStorage: {
       store: {},
       getItem(k) {
@@ -542,8 +574,17 @@ function createHarness(fetchImpl) {
     parseFloat,
   };
 
-  // Replace only the static ESM import line for in-VM testing
-  const runnable = source.replace(/^import\s+\{\s*app\s*\}\s+from\s+["'][^"']+["'];?/m, "");
+  // Load private_mode.js into the same VM sandbox, then comfy_lock.js
+  const runnablePrivate = privateSource.replace(
+    /^export\s+function\s+createPrivateModeController/m,
+    "function createPrivateModeController"
+  );
+  vm.runInNewContext(runnablePrivate, sandbox, { filename: "private_mode.js" });
+
+  // Replace only the static ESM import lines for in-VM testing
+  const runnable = source
+    .replace(/^import\s+\{\s*app\s*\}\s+from\s+["'][^"']+["'];?/m, "")
+    .replace(/^import\s+\{\s*createPrivateModeController\s*\}\s+from\s+["'][^"']+["'];?/m, "");
   vm.runInNewContext(runnable, sandbox, { filename: "comfy_lock.js" });
 
   return {
@@ -555,6 +596,16 @@ function createHarness(fetchImpl) {
     registeredSettings,
     getExt: () => registeredExt,
     getGraphStats: () => ({ graphStarted, graphStopped }),
+    getWinListeners: () => winListeners,
+    getBroadcastChannels: () => bcInstances,
+    dispatchWindowKey(key, extra = {}) {
+      const ev = new MockEvent("keydown", { key, ...extra });
+      for (const capture of ["c", "b"]) {
+        const list = winListeners.get(`keydown:${capture}`) || [];
+        for (const fn of [...list]) fn(ev);
+      }
+      return ev;
+    },
     cleanupTimers() {
       for (const id of timers) {
         clearTimeout(id);
@@ -936,6 +987,189 @@ async function runTests() {
       assert.equal(cleared, true);
       assert.ok(logList.textContent.includes("No blocked connections recorded."));
       assert.equal(savedPolicy, null);
+    } finally {
+      h.cleanupTimers();
+    }
+  }
+
+  // --- Test G: 4-Tier Private Mode UI, WeakMap tooltip scrubber, exit cache-bust, shortcut & BC sync ---
+  {
+    let backend = {
+      locked: false,
+      is_private: false,
+      private_mode: false,
+      private_settings: {
+        hide_media: true,
+        hide_text: true,
+        hide_node_titles: true,
+        mask_style: "opaque",
+        require_password_to_exit: true,
+        mask_backend_media: true,
+        persist_across_restart: false,
+      },
+      configured: true,
+      authenticated: true,
+      lock_mode: "in_place",
+      restart_mode: "persist",
+      auto_lock_minutes: 0,
+      client_is_local: true,
+      network_policy: { mode: "allow_all", whitelist: [], blacklist: [], allow_remote_password_bypass: false },
+      network_exposure: { listen_address: "127.0.0.1", port: 8188, is_exposed: false, local_ips: [], summary: "" },
+    };
+    const h = createHarness(async (url, opts = {}) => {
+      const method = opts.method || "GET";
+      if (url === "/comfy-lock/status") return { ok: true, status: 200, json: async () => ({ ...backend }) };
+      if (url === "/comfy-lock/private-mode" && method === "POST") {
+        const body = JSON.parse(opts.body);
+        if (body.enabled) {
+          backend.is_private = true;
+          backend.private_mode = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              is_private: true,
+              private_mode: true,
+              private_settings: { ...backend.private_settings },
+            }),
+          };
+        }
+        if (body.password === "wrong") {
+          return { ok: false, status: 401, json: async () => ({ error: "Invalid password." }) };
+        }
+        if (body.password === "secret") {
+          backend.is_private = false;
+          backend.private_mode = false;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              is_private: false,
+              private_mode: false,
+              private_settings: { ...backend.private_settings },
+            }),
+          };
+        }
+      }
+      if (url === "/comfy-lock/lock" && method === "POST") {
+        backend.locked = true;
+        backend.authenticated = false;
+        return { ok: true, status: 200, json: async () => ({ status: "locked", locked: true, lock_mode: "in_place" }) };
+      }
+      if (url === "/comfy-lock/unlock" && method === "POST") {
+        backend.locked = false;
+        backend.authenticated = true;
+        return { ok: true, status: 200, json: async () => ({ status: "unlocked", locked: false, authenticated: true }) };
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    try {
+      // Seed DOM nodes with titles & masked/unmasked image URLs
+      const tipNode = h.document.createElement("div");
+      tipNode.setAttribute("title", "Sensitive LoRA filename");
+      h.vueApp.appendChild(tipNode);
+
+      const viewImg = h.document.createElement("img");
+      viewImg.setAttribute("src", "/view?filename=secret.png");
+      viewImg.src = "/view?filename=secret.png";
+      h.vueApp.appendChild(viewImg);
+
+      const saturnImg = h.document.createElement("img");
+      saturnImg.setAttribute("src", "/saturnnodes/character_presets/get_preview?name=hero");
+      saturnImg.src = "/saturnnodes/character_presets/get_preview?name=hero";
+      h.vueApp.appendChild(saturnImg);
+
+      const unrelatedImg = h.document.createElement("img");
+      unrelatedImg.setAttribute("src", "/static/icon.png");
+      unrelatedImg.src = "/static/icon.png";
+      h.vueApp.appendChild(unrelatedImg);
+
+      await h.getExt().setup();
+
+      // Topbar Private button exists
+      const privBtn = h.document.getElementById("cvlTopbarPrivateBtn");
+      assert.ok(privBtn, "Topbar Private button must exist");
+      assert.equal(h.document.title, "ComfyUI");
+
+      // Turn ON via Ctrl+Shift+P shortcut
+      h.dispatchWindowKey("P", { ctrlKey: true, shiftKey: true });
+      await flush();
+
+      const rootCL = h.document.documentElement.classList;
+      assert.equal(rootCL.contains("cvl-private-active"), true);
+      assert.equal(rootCL.contains("cvl-private-media"), true);
+      assert.equal(rootCL.contains("cvl-private-opaque"), true);
+      assert.equal(rootCL.contains("cvl-private-text"), true);
+      assert.equal(rootCL.contains("cvl-private-titles"), true);
+      assert.equal(h.document.title, "ComfyUI \u2014 Private Mode");
+      assert.equal(tipNode.hasAttribute("title"), false, "Native title tooltip must be scrubbed");
+      assert.ok(privBtn.classList.contains("cvl-btn-private-active"));
+      assert.equal(privBtn.getAttribute("aria-pressed"), "true");
+      assert.ok(privBtn.getAttribute("title"), "ComfyUI-Lock's own topbar tooltip must be exempt");
+
+      // 3rd tab "Private Mode" disables editing while Private Mode is active
+      h.document.getElementById("cvlTopbarSettingsBtn").click();
+      await flush();
+      const privTab = h.document.getElementById("cvlTabPrivate");
+      assert.ok(privTab, "Private Mode settings tab must exist");
+      privTab.click();
+      await flush();
+      assert.ok(h.document.getElementById("cvlPrivateActiveNotice"), "Active warning banner must show");
+      assert.ok(h.document.getElementById("cvlModalBody").textContent.includes("same shared password"));
+      assert.equal(h.document.getElementById("cvlSavePrivateBtn").disabled, true);
+      h.document.getElementById("cvlCloseBtn").click();
+
+      // Full Lock Veil takes precedence and unlocking restores prior is_private
+      h.document.getElementById("cvlTopbarLockBtn").click();
+      await flush();
+      assert.ok(h.document.getElementById("comfy-lock-veil"));
+      h.document.getElementById("cvlVeilPw").value = "secret";
+      h.document.getElementById("cvlVeilForm").dispatchEvent(new MockEvent("submit"));
+      await flush();
+      await flush();
+      assert.equal(h.document.getElementById("comfy-lock-veil"), null);
+      assert.equal(rootCL.contains("cvl-private-active"), true, "Prior Private Mode must be restored on unlock");
+
+      // Attempting exit via button opens #cvl-private-exit-modal
+      privBtn.click();
+      await flush();
+      const exitModal = h.document.getElementById("cvl-private-exit-modal");
+      assert.ok(exitModal, "Exit modal must open when require_password_to_exit is true");
+
+      // Wrong password keeps Private Mode ON
+      h.document.getElementById("cvlPrivateExitPw").value = "wrong";
+      h.document.getElementById("cvlPrivateExitForm").dispatchEvent(new MockEvent("submit"));
+      await flush();
+      assert.equal(h.document.getElementById("cvlPrivateExitErr").textContent, "Invalid password.");
+      assert.equal(rootCL.contains("cvl-private-active"), true);
+
+      // Correct shared password exits cleanly, restores tooltips/title, and cache-busts masked images
+      h.document.getElementById("cvlPrivateExitPw").value = "secret";
+      h.document.getElementById("cvlPrivateExitForm").dispatchEvent(new MockEvent("submit"));
+      await flush();
+      assert.equal(h.document.getElementById("cvl-private-exit-modal"), null);
+      assert.equal(rootCL.contains("cvl-private-active"), false);
+      assert.equal(h.document.title, "ComfyUI");
+      assert.equal(tipNode.getAttribute("title"), "Sensitive LoRA filename");
+      assert.ok(viewImg.src.includes("_cvl_r="), "/view image must be soft cache-busted on exit");
+      assert.ok(saturnImg.src.includes("_cvl_r="), "/saturnnodes/ image must be soft cache-busted on exit");
+      assert.equal(unrelatedImg.src, "/static/icon.png", "Unrelated image must remain untouched");
+
+      // BroadcastChannel PRIVATE_CHANGED sync
+      backend.is_private = true;
+      backend.private_mode = true;
+      backend.private_settings = { ...backend.private_settings, mask_style: "blur" };
+      const otherTab = new (h.getBroadcastChannels()[0].constructor)("comfy_lock_channel");
+      otherTab.postMessage({
+        type: "PRIVATE_CHANGED",
+        is_private: true,
+        private_settings: { ...backend.private_settings },
+      });
+      assert.equal(rootCL.contains("cvl-private-active"), true);
+      assert.equal(rootCL.contains("cvl-private-blur"), true);
+      assert.equal(rootCL.contains("cvl-private-opaque"), false);
     } finally {
       h.cleanupTimers();
     }

@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 
 from aiohttp import web
 
-from .crypto import verify_csrf_token
+from .auth_utils import verify_csrf_token
 from .middleware import get_queue_counts
 from .state import (
     VaultLockState,
@@ -325,7 +325,7 @@ def register_vaultlock_routes(
         except Exception:
             return web.json_response({"error": "Invalid JSON body."}, status=400, headers=NO_STORE_HEADERS)
 
-        # Accept both flat {restart_mode?, lock_mode?, auto_lock_minutes?} and nested {settings: {...}}
+        # Accept both flat {restart_mode?, lock_mode?, auto_lock_minutes?, private_settings?} and nested {settings: {...}}
         if isinstance(body.get("settings"), dict):
             settings_dict = body["settings"]
         else:
@@ -333,8 +333,66 @@ def register_vaultlock_routes(
                 k: body[k] for k in ("restart_mode", "lock_mode", "auto_lock_minutes") if k in body
             }
 
+        private_updates = None
+        if "private_settings" in body:
+            private_updates = body["private_settings"]
+        elif isinstance(body.get("settings"), dict) and "private_settings" in body["settings"]:
+            private_updates = body["settings"]["private_settings"]
+
+        if private_updates is not None:
+            if not isinstance(private_updates, dict):
+                return web.json_response(
+                    {"error": "private_settings must be a JSON object."},
+                    status=400,
+                    headers=NO_STORE_HEADERS,
+                )
+            # Security guard: prevent bypassing Private Mode by toggling its settings off while active.
+            if (
+                state.is_private
+                and state.private_settings.get("require_password_to_exit", True)
+                and state.has_password()
+            ):
+                password = body.get("password", "")
+                if not isinstance(password, str) or not password:
+                    return web.json_response(
+                        {
+                            "error": "Password required to modify Private Mode settings while Private Mode is active.",
+                            "lockout_remaining": state.get_remaining_lockout(),
+                            "failed_attempts": state.failed_attempts,
+                        },
+                        status=401,
+                        headers=NO_STORE_HEADERS,
+                    )
+                try:
+                    await state.verify_shared_password(password)
+                except TimeoutError as exc:
+                    return web.json_response(
+                        {
+                            "error": str(exc),
+                            "lockout_remaining": state.get_remaining_lockout(),
+                            "failed_attempts": state.failed_attempts,
+                        },
+                        status=429,
+                        headers=NO_STORE_HEADERS,
+                    )
+                except PermissionError as exc:
+                    return web.json_response(
+                        {
+                            "error": str(exc),
+                            "lockout_remaining": state.get_remaining_lockout(),
+                            "failed_attempts": state.failed_attempts,
+                        },
+                        status=401,
+                        headers=NO_STORE_HEADERS,
+                    )
+
         try:
             updated = await state.update_settings(settings_dict)
+            updated_private = (
+                state.update_private_settings(private_updates)
+                if private_updates is not None
+                else state.get_private_settings()
+            )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400, headers=NO_STORE_HEADERS)
 
@@ -346,6 +404,93 @@ def register_vaultlock_routes(
                 "lock_mode": updated["lock_mode"],
                 "auto_lock_minutes": updated["auto_lock_minutes"],
                 "settings": updated,
+                "is_private": state.is_private,
+                "private_mode": state.is_private,
+                "private_settings": updated_private,
+            },
+            headers=NO_STORE_HEADERS,
+        )
+
+    @routes.post("/comfy-lock/private-mode")
+    async def handle_private_mode(request: web.Request) -> web.Response:
+        if not _verify_csrf(request, state):
+            return web.json_response({"error": "CSRF verification failed."}, status=403, headers=NO_STORE_HEADERS)
+
+        client_is_local = is_request_local(request)
+        authenticated = state.is_request_authenticated(request)
+        if not client_is_local and not authenticated:
+            return web.json_response(
+                {"error": "Private Mode requires localhost or an authenticated session."},
+                status=403,
+                headers=NO_STORE_HEADERS,
+            )
+        if state.is_locked and not authenticated:
+            return web.json_response(
+                {"error": "Authentication required to toggle Private Mode while locked."},
+                status=401,
+                headers=NO_STORE_HEADERS,
+            )
+
+        try:
+            body = await _read_json(request, max_bytes=4096)
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body."}, status=400, headers=NO_STORE_HEADERS)
+
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return web.json_response(
+                {"error": "Field 'enabled' must be a boolean."},
+                status=400,
+                headers=NO_STORE_HEADERS,
+            )
+
+        if enabled:
+            public_status = state.set_private_mode(True)
+            return web.json_response(
+                {
+                    "ok": True,
+                    "is_private": True,
+                    "private_mode": True,
+                    "private_settings": public_status["private_settings"],
+                    "status": public_status,
+                },
+                headers=NO_STORE_HEADERS,
+            )
+
+        password = body.get("password", "")
+        if not isinstance(password, str):
+            return web.json_response({"error": "Password must be a string."}, status=400, headers=NO_STORE_HEADERS)
+
+        try:
+            public_status = await state.exit_private_mode_with_password(password)
+        except TimeoutError as exc:
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "lockout_remaining": state.get_remaining_lockout(),
+                    "failed_attempts": state.failed_attempts,
+                },
+                status=429,
+                headers=NO_STORE_HEADERS,
+            )
+        except PermissionError as exc:
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "lockout_remaining": state.get_remaining_lockout(),
+                    "failed_attempts": state.failed_attempts,
+                },
+                status=401,
+                headers=NO_STORE_HEADERS,
+            )
+
+        return web.json_response(
+            {
+                "ok": True,
+                "is_private": False,
+                "private_mode": False,
+                "private_settings": public_status["private_settings"],
+                "status": public_status,
             },
             headers=NO_STORE_HEADERS,
         )

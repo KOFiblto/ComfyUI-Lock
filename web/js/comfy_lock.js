@@ -11,6 +11,7 @@
  */
 
 import { app } from "../../../scripts/app.js";
+import { createPrivateModeController } from "./private_mode.js";
 
 (function () {
   "use strict";
@@ -19,16 +20,29 @@ import { app } from "../../../scripts/app.js";
   window.__COMFY_LOCK_INITIALIZED__ = true;
 
   const comfyApp = window?.comfyAPI?.app?.app || app;
+  const privateController = createPrivateModeController({ app: comfyApp });
   const CSRF_HEADER = "X-ComfyLock-CSRF-Token";
   const VEIL_ID = "comfy-lock-veil";
   const MODAL_ID = "cvl-settings-modal";
+  const PRIVATE_EXIT_MODAL_ID = "cvl-private-exit-modal";
   const TOPBAR_ID = "comfy-lock-topbar-group";
   const STYLE_ID = "comfy-lock-styles";
   const NON_RENDER_TAGS = new Set(["SCRIPT", "STYLE", "LINK", "META", "TEMPLATE", "NOSCRIPT"]);
   const VALID_LOCK_MODES = new Set(["in_place", "hard_unload"]);
   const VALID_RESTART_MODES = new Set(["persist", "always_locked", "always_unlocked"]);
   const VALID_POLICY_MODES = new Set(["allow_all", "block_non_local", "whitelist", "blacklist"]);
+  const VALID_PRIVATE_MASK_STYLES = new Set(["opaque", "blur"]);
   const PRESET_AUTO_LOCK_MINUTES = new Set([0, 5, 15, 30, 60]);
+
+  const DEFAULT_PRIVATE_SETTINGS = {
+    hide_media: true,
+    hide_text: true,
+    hide_node_titles: true,
+    mask_style: "opaque",
+    require_password_to_exit: true,
+    mask_backend_media: true,
+    persist_across_restart: false,
+  };
 
   const STATUS_POLL_IDLE_MS = 3500;
   const STATUS_POLL_LOCKED_MS = 3000;
@@ -39,6 +53,9 @@ import { app } from "../../../scripts/app.js";
   // ---------------------------------------------------------------------------
   let statusState = {
     locked: false,
+    is_private: false,
+    private_mode: false,
+    private_settings: { ...DEFAULT_PRIVATE_SETTINGS },
     configured: false,
     authenticated: false,
     restart_mode: "persist",
@@ -78,10 +95,14 @@ import { app } from "../../../scripts/app.js";
   let pendingLockAbortTimer = null;
   let retryCountdownTimer = null;
   let retryUntilMs = 0;
+  let privateExitCountdownTimer = null;
+  let privateExitRetryUntilMs = 0;
+  let privateExitKeyHandler = null;
   let lastActivityMs = Date.now();
   let autoLockTimer = null;
   let topbarGroupEl = null;
   let lockBtnEl = null;
+  let privateBtnEl = null;
   let settingsBtnEl = null;
   let settingsDotEl = null;
   let modalKeyHandler = null;
@@ -299,6 +320,37 @@ import { app } from "../../../scripts/app.js";
     const exposure = raw.network_exposure && typeof raw.network_exposure === "object" ? raw.network_exposure : {};
 
     const locked = typeof raw.locked === "boolean" ? raw.locked : Boolean(raw.is_locked);
+    const isPrivate =
+      typeof raw.is_private === "boolean"
+        ? raw.is_private
+        : typeof raw.private_mode === "boolean"
+        ? raw.private_mode
+        : Boolean(statusState.is_private);
+    const psRaw = raw.private_settings && typeof raw.private_settings === "object" ? raw.private_settings : {};
+    const prevPs = statusState.private_settings || DEFAULT_PRIVATE_SETTINGS;
+    const privateSettings = {
+      hide_media: typeof psRaw.hide_media === "boolean" ? psRaw.hide_media : Boolean(prevPs.hide_media),
+      hide_text: typeof psRaw.hide_text === "boolean" ? psRaw.hide_text : Boolean(prevPs.hide_text),
+      hide_node_titles:
+        typeof psRaw.hide_node_titles === "boolean" ? psRaw.hide_node_titles : Boolean(prevPs.hide_node_titles),
+      mask_style: VALID_PRIVATE_MASK_STYLES.has(psRaw.mask_style)
+        ? psRaw.mask_style
+        : VALID_PRIVATE_MASK_STYLES.has(prevPs.mask_style)
+        ? prevPs.mask_style
+        : "opaque",
+      require_password_to_exit:
+        typeof psRaw.require_password_to_exit === "boolean"
+          ? psRaw.require_password_to_exit
+          : Boolean(prevPs.require_password_to_exit),
+      mask_backend_media:
+        typeof psRaw.mask_backend_media === "boolean"
+          ? psRaw.mask_backend_media
+          : Boolean(prevPs.mask_backend_media),
+      persist_across_restart:
+        typeof psRaw.persist_across_restart === "boolean"
+          ? psRaw.persist_across_restart
+          : Boolean(prevPs.persist_across_restart),
+    };
     const configured = typeof raw.configured === "boolean" ? raw.configured : Boolean(raw.has_password);
     const restartModeRaw = raw.restart_mode ?? settings.restart_mode ?? statusState.restart_mode;
     const lockModeRaw = raw.lock_mode ?? settings.lock_mode ?? statusState.lock_mode;
@@ -316,6 +368,9 @@ import { app } from "../../../scripts/app.js";
 
     return {
       locked,
+      is_private: isPrivate,
+      private_mode: isPrivate,
+      private_settings: privateSettings,
       configured,
       authenticated: Boolean(raw.authenticated),
       restart_mode: VALID_RESTART_MODES.has(restartModeRaw) ? restartModeRaw : "persist",
@@ -403,9 +458,24 @@ import { app } from "../../../scripts/app.js";
         statusState.locked = false;
         statusState.authenticated = true;
         hideLockVeil({ fade: true });
+        syncPrivateModeUI();
         updateTopbarUI();
         scheduleStatusPoll();
         fetchStatus();
+      } else if (data.type === "PRIVATE_CHANGED") {
+        statusState.is_private = Boolean(data.is_private);
+        statusState.private_mode = statusState.is_private;
+        if (data.private_settings && typeof data.private_settings === "object") {
+          statusState.private_settings = {
+            ...statusState.private_settings,
+            ...data.private_settings,
+          };
+        }
+        if (!statusState.is_private) {
+          closePrivateExitModal();
+        }
+        syncPrivateModeUI();
+        updateTopbarUI();
       }
     };
   }
@@ -691,6 +761,18 @@ import { app } from "../../../scripts/app.js";
         padding: 0;
         width: 28px;
         height: 28px;
+      }
+      .cvl-btn-private-active {
+        border-color: var(--cvl-warning) !important;
+        background: color-mix(in srgb, var(--cvl-warning) 20%, var(--cvl-secondary)) !important;
+        color: var(--cvl-fg) !important;
+      }
+      .cvl-private-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--cvl-warning);
+        display: inline-block;
       }
       .cvl-status-dot {
         position: absolute;
@@ -1337,9 +1419,11 @@ import { app } from "../../../scripts/app.js";
       if (!res.ok) return;
       const raw = await readJsonSafe(res);
       statusState = normalizeStatus(raw);
+      syncPrivateModeUI();
       updateTopbarUI();
 
       if (statusState.locked && !statusState.authenticated) {
+        closePrivateExitModal();
         if (statusState.lock_mode === "hard_unload") {
           hardUnloadRedirect();
         } else {
@@ -1347,6 +1431,7 @@ import { app } from "../../../scripts/app.js";
         }
       } else if (!statusState.locked && isVeilActive) {
         hideLockVeil({ fade: true });
+        syncPrivateModeUI();
       } else if (isVeilActive) {
         updateVeilQueueBadge();
       }
@@ -1438,6 +1523,285 @@ import { app } from "../../../scripts/app.js";
   }
 
   // ---------------------------------------------------------------------------
+  // Private Mode Controls & Exit Modal
+  // ---------------------------------------------------------------------------
+  function syncPrivateModeUI() {
+    privateController.applyState(statusState.is_private, statusState.private_settings);
+    if (!statusState.is_private) {
+      closePrivateExitModal();
+    }
+  }
+
+  function clearPrivateExitCountdown() {
+    if (privateExitCountdownTimer) {
+      clearInterval(privateExitCountdownTimer);
+      privateExitCountdownTimer = null;
+    }
+    privateExitRetryUntilMs = 0;
+  }
+
+  function startPrivateExitCountdown(seconds, btn, errEl, baseMsg) {
+    clearPrivateExitCountdown();
+    const waitSec = Math.max(1, Math.ceil(Number(seconds) || 0));
+    privateExitRetryUntilMs = Date.now() + waitSec * 1000;
+
+    const renderTick = () => {
+      const remaining = Math.ceil((privateExitRetryUntilMs - Date.now()) / 1000);
+      if (remaining <= 0) {
+        clearPrivateExitCountdown();
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Exit Private Mode";
+        }
+        if (errEl) errEl.textContent = "";
+        return;
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = `Retry in ${remaining}s`;
+      }
+      if (errEl) {
+        errEl.textContent = baseMsg ? `${baseMsg} (${remaining}s)` : `Too many attempts. Try again in ${remaining}s.`;
+      }
+    };
+
+    renderTick();
+    privateExitCountdownTimer = setInterval(renderTick, 500);
+  }
+
+  function closePrivateExitModal() {
+    clearPrivateExitCountdown();
+    if (privateExitKeyHandler) {
+      window.removeEventListener("keydown", privateExitKeyHandler, true);
+      privateExitKeyHandler = null;
+    }
+    const existing = document.getElementById(PRIVATE_EXIT_MODAL_ID);
+    if (existing) existing.remove();
+  }
+
+  async function requestPrivateModeChange(enabled, password = "") {
+    const payload = enabled ? { enabled: true } : { enabled: false, password };
+    const res = await fetch("/comfy-lock/private-mode", {
+      method: "POST",
+      headers: buildHeaders(true),
+      body: JSON.stringify(payload),
+      cache: "no-store",
+    });
+    const data = await readJsonSafe(res);
+    return { res, data };
+  }
+
+  function openPrivateExitModal() {
+    ensureStyles();
+    closePrivateExitModal();
+    closeSettingsModal();
+
+    const backdrop = el("div", {
+      id: PRIVATE_EXIT_MODAL_ID,
+      className: "cvl-modal-backdrop",
+      style: "z-index: 2147483000;",
+      onClick: (e) => {
+        if (e.target === backdrop) closePrivateExitModal();
+      },
+    });
+
+    const errText = el("div", { id: "cvlPrivateExitErr", className: "cvl-veil-error", role: "alert" });
+    const submitBtn = el("button", {
+      type: "submit",
+      id: "cvlPrivateExitBtn",
+      className: "cvl-veil-submit",
+      text: "Exit Private Mode",
+    });
+
+    let pwField = null;
+    const handleExit = async () => {
+      if (privateExitRetryUntilMs > Date.now()) return;
+      const password = pwField.input.value;
+      if (!password) {
+        errText.textContent = "Please enter your password.";
+        pwField.input.focus();
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Verifying...";
+      errText.textContent = "";
+
+      try {
+        const { res, data } = await requestPrivateModeChange(false, password);
+        if (res.ok && data.ok) {
+          statusState.is_private = false;
+          statusState.private_mode = false;
+          if (data.private_settings && typeof data.private_settings === "object") {
+            statusState.private_settings = {
+              ...statusState.private_settings,
+              ...data.private_settings,
+            };
+          }
+          closePrivateExitModal();
+          syncPrivateModeUI();
+          updateTopbarUI();
+          if (bc) {
+            bc.postMessage({
+              type: "PRIVATE_CHANGED",
+              is_private: false,
+              private_settings: statusState.private_settings,
+            });
+          }
+          return;
+        }
+
+        pwField.input.value = "";
+        card.classList.remove("cvl-shake");
+        void card.offsetWidth;
+        card.classList.add("cvl-shake");
+
+        const retryAfter = Number(data.retry_after ?? data.lockout_remaining ?? 0);
+        if (res.status === 429 || retryAfter > 0) {
+          startPrivateExitCountdown(
+            retryAfter > 0 ? retryAfter : 5,
+            submitBtn,
+            errText,
+            data.error || "Too many failed attempts."
+          );
+        } else {
+          errText.textContent = data.error || "Incorrect password.";
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Exit Private Mode";
+          pwField.input.focus();
+        }
+      } catch (_) {
+        errText.textContent = "Connection error. Please try again.";
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Exit Private Mode";
+      }
+    };
+
+    pwField = createPasswordField({
+      id: "cvlPrivateExitPw",
+      placeholder: "Enter shared ComfyUI-Lock password...",
+      autocomplete: "current-password",
+      required: true,
+      darkVeil: true,
+      onEnter: handleExit,
+    });
+
+    const cancelBtn = el("button", {
+      type: "button",
+      className: "cvl-btn",
+      style: "width: 100%; margin-top: 8px; height: 34px;",
+      text: "Stay in Private Mode",
+      onClick: closePrivateExitModal,
+    });
+
+    const form = el(
+      "form",
+      {
+        id: "cvlPrivateExitForm",
+        autocomplete: "off",
+        onSubmit: (e) => {
+          e.preventDefault();
+          handleExit();
+        },
+      },
+      pwField.wrap,
+      submitBtn,
+      cancelBtn,
+      errText
+    );
+
+    const card = el(
+      "div",
+      { className: "cvl-veil-card", role: "dialog", "aria-modal": "true", "aria-label": "Exit Private Mode" },
+      el("div", { className: "cvl-icon-ring" }, createEyeIcon(true)),
+      el("h2", { text: "Exit Private Mode" }),
+      el("p", {
+        className: "cvl-veil-subtitle",
+        text: "Enter your shared ComfyUI-Lock password to unmask images, prompts, and model names.",
+      }),
+      form
+    );
+
+    backdrop.appendChild(card);
+    document.body.appendChild(backdrop);
+
+    privateExitKeyHandler = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePrivateExitModal();
+      }
+    };
+    window.addEventListener("keydown", privateExitKeyHandler, true);
+
+    setTimeout(() => {
+      pwField?.input?.focus?.();
+    }, 20);
+  }
+
+  async function togglePrivateMode() {
+    if (isVeilActive) return;
+
+    if (!statusState.is_private) {
+      try {
+        const { res, data } = await requestPrivateModeChange(true);
+        if (!res.ok) return;
+        statusState.is_private = true;
+        statusState.private_mode = true;
+        if (data.private_settings && typeof data.private_settings === "object") {
+          statusState.private_settings = {
+            ...statusState.private_settings,
+            ...data.private_settings,
+          };
+        }
+        closeSettingsModal();
+        syncPrivateModeUI();
+        updateTopbarUI();
+        if (bc) {
+          bc.postMessage({
+            type: "PRIVATE_CHANGED",
+            is_private: true,
+            private_settings: statusState.private_settings,
+          });
+        }
+      } catch (_) {}
+      return;
+    }
+
+    const requirePw = Boolean(statusState.private_settings?.require_password_to_exit);
+    if (requirePw && statusState.configured) {
+      openPrivateExitModal();
+      return;
+    }
+
+    try {
+      const { res, data } = await requestPrivateModeChange(false, "");
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 429) {
+          openPrivateExitModal();
+        }
+        return;
+      }
+      statusState.is_private = false;
+      statusState.private_mode = false;
+      if (data.private_settings && typeof data.private_settings === "object") {
+        statusState.private_settings = {
+          ...statusState.private_settings,
+          ...data.private_settings,
+        };
+      }
+      syncPrivateModeUI();
+      updateTopbarUI();
+      if (bc) {
+        bc.postMessage({
+          type: "PRIVATE_CHANGED",
+          is_private: false,
+          private_settings: statusState.private_settings,
+        });
+      }
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
   // Zero-Reload Instant In-Place Lock Veil
   // ---------------------------------------------------------------------------
   function clearRetryCountdown() {
@@ -1492,6 +1856,7 @@ import { app } from "../../../scripts/app.js";
   function showLockVeil() {
     ensureStyles();
     closeSettingsModal();
+    closePrivateExitModal();
 
     if (veilFadeTimer) {
       clearTimeout(veilFadeTimer);
@@ -1576,6 +1941,7 @@ import { app } from "../../../scripts/app.js";
           lastActivityMs = Date.now();
           if (bc) bc.postMessage({ type: "UNLOCKED" });
           hideLockVeil({ fade: true });
+          syncPrivateModeUI();
           updateTopbarUI();
           scheduleStatusPoll();
           return;
@@ -2445,12 +2811,184 @@ import { app } from "../../../scripts/app.js";
     bodyEl.appendChild(logList);
   }
 
+  function buildPrivateTab(bodyEl) {
+    clearChildren(bodyEl);
+
+    const ps = statusState.private_settings || DEFAULT_PRIVATE_SETTINGS;
+    const isLockedByActive = Boolean(statusState.is_private);
+
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-banner cvl-banner-info" },
+        el("div", { className: "cvl-banner-title", text: "Shared Password Protection" }),
+        el("div", { text: "Uses the same shared password as Screen Lock & Remote Access." })
+      )
+    );
+
+    if (isLockedByActive) {
+      bodyEl.appendChild(
+        el(
+          "div",
+          { className: "cvl-banner cvl-banner-warning", id: "cvlPrivateActiveNotice" },
+          el("div", { className: "cvl-banner-title", text: "Private Mode Is Currently Active" }),
+          el("div", { text: "Exit Private Mode first before changing Private Mode settings." })
+        )
+      );
+    }
+
+    const makeToggle = (id, title, desc, checked) => {
+      const input = el("input", {
+        type: "checkbox",
+        id,
+        checked: Boolean(checked),
+        disabled: isLockedByActive,
+      });
+      const row = el(
+        "label",
+        { className: "cvl-checkbox-row", for: id },
+        input,
+        el(
+          "div",
+          { className: "cvl-checkbox-text" },
+          el("strong", { text: title }),
+          el("span", { text: desc })
+        )
+      );
+      return { input, row };
+    };
+
+    const hideMedia = makeToggle(
+      "cvlPrivateHideMedia",
+      "Hide Media & Previews",
+      "Masks node preview images, live latent docks, Assets/Queue thumbnails, preset cards, videos, and minimap canvases.",
+      ps.hide_media
+    );
+    const hideText = makeToggle(
+      "cvlPrivateHideText",
+      "Hide Prompts, Model Names & Labels",
+      "Masks prompt textareas, dropdown labels/overlays, workflow tab names, filenames, and toasts without mutating your workflow.",
+      ps.hide_text
+    );
+    const hideTitles = makeToggle(
+      "cvlPrivateHideTitles",
+      "Hide Node Titles",
+      "Masks node titles on both Classic LiteGraph canvas and Nodes 2.0 headers.",
+      ps.hide_node_titles
+    );
+
+    const maskStyleSelect = el(
+      "select",
+      { id: "cvlPrivateMaskStyle", className: "cvl-select", disabled: isLockedByActive },
+      el("option", { value: "opaque", text: "Opaque (Dark Solid / Hatched Mask)", selected: ps.mask_style !== "blur" }),
+      el("option", { value: "blur", text: "Blur (Heavy Gaussian Blur)", selected: ps.mask_style === "blur" })
+    );
+
+    const requirePw = makeToggle(
+      "cvlPrivateRequirePw",
+      "Require Password to Exit Private Mode",
+      "When a shared password is set, exiting Private Mode (or changing these settings while active) requires your password.",
+      ps.require_password_to_exit
+    );
+    const maskBackend = makeToggle(
+      "cvlPrivateMaskBackend",
+      "Mask Backend Media & WebSocket Previews",
+      "Serves a 1x1 dark placeholder PNG for image/asset routes, redacts metadata endpoints, and drops binary live preview frames.",
+      ps.mask_backend_media
+    );
+    const persistRestart = makeToggle(
+      "cvlPrivatePersist",
+      "Persist Private Mode Across Restarts",
+      "Keep Private Mode enabled automatically if ComfyUI restarts while Private Mode is on.",
+      ps.persist_across_restart
+    );
+
+    const msgEl = el("div", { className: "cvl-msg", role: "status" });
+    const saveBtn = el("button", {
+      type: "button",
+      id: "cvlSavePrivateBtn",
+      className: "cvl-btn-primary",
+      text: "Save Private Mode Settings",
+      disabled: isLockedByActive,
+      onClick: async () => {
+        showInlineMessage(msgEl, "");
+        saveBtn.disabled = true;
+        const nextSettings = {
+          hide_media: Boolean(hideMedia.input.checked),
+          hide_text: Boolean(hideText.input.checked),
+          hide_node_titles: Boolean(hideTitles.input.checked),
+          mask_style: maskStyleSelect.value === "blur" ? "blur" : "opaque",
+          require_password_to_exit: Boolean(requirePw.input.checked),
+          mask_backend_media: Boolean(maskBackend.input.checked),
+          persist_across_restart: Boolean(persistRestart.input.checked),
+        };
+        try {
+          const res = await fetch("/comfy-lock/settings", {
+            method: "POST",
+            headers: buildHeaders(true),
+            body: JSON.stringify({ private_settings: nextSettings }),
+          });
+          const data = await readJsonSafe(res);
+          if (!res.ok) {
+            showInlineMessage(msgEl, data.error || "Failed to save Private Mode settings.", "error");
+            saveBtn.disabled = isLockedByActive;
+            return;
+          }
+          statusState.private_settings = data.private_settings
+            ? { ...nextSettings, ...data.private_settings }
+            : nextSettings;
+          syncPrivateModeUI();
+          showInlineMessage(msgEl, "Private Mode settings saved.", "success");
+          saveBtn.disabled = false;
+        } catch (_) {
+          showInlineMessage(msgEl, "Connection error saving settings.", "error");
+          saveBtn.disabled = false;
+        }
+      },
+    });
+
+    bodyEl.appendChild(el("div", { className: "cvl-section-title", text: "Visual Masking" }));
+    bodyEl.appendChild(hideMedia.row);
+    bodyEl.appendChild(hideText.row);
+    bodyEl.appendChild(hideTitles.row);
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-form-row" },
+        el("label", { for: "cvlPrivateMaskStyle", text: "Mask Style" }),
+        maskStyleSelect
+      )
+    );
+    bodyEl.appendChild(el("hr", { className: "cvl-divider" }));
+    bodyEl.appendChild(el("div", { className: "cvl-section-title", text: "Security & Persistence" }));
+    bodyEl.appendChild(requirePw.row);
+    bodyEl.appendChild(maskBackend.row);
+    bodyEl.appendChild(persistRestart.row);
+    bodyEl.appendChild(saveBtn);
+    bodyEl.appendChild(msgEl);
+    bodyEl.appendChild(
+      el(
+        "div",
+        { className: "cvl-footer-note" },
+        "Shortcut: press ",
+        el("code", { text: "Ctrl+Shift+P" }),
+        " to toggle Private Mode. Emergency exit: create ",
+        el("code", { text: "PRIVATE_OFF_NOW" }),
+        " in ",
+        el("code", { text: "user/default/ComfyUI-Lock/" }),
+        " or run ",
+        el("code", { text: "python unlock_cli.py --private-off" }),
+        "."
+      )
+    );
+  }
+
   function openSettingsModal(options = {}) {
     ensureStyles();
     closeSettingsModal();
 
     const opts = typeof options === "string" ? { notice: options } : options || {};
-    const initialTab = opts.tab === "lan" ? "lan" : "lock";
+    const initialTab = opts.tab === "lan" ? "lan" : opts.tab === "private" ? "private" : "lock";
     activeModalTab = initialTab;
 
     const backdrop = el("div", {
@@ -2477,6 +3015,13 @@ import { app } from "../../../scripts/app.js";
       role: "tab",
       text: "\uD83D\uDEE1\uFE0F LAN / Remote Access",
     });
+    const privateTabBtn = el("button", {
+      type: "button",
+      className: "cvl-tab-btn",
+      id: "cvlTabPrivate",
+      role: "tab",
+      text: "Private Mode",
+    });
 
     const switchTab = (tab) => {
       activeModalTab = tab;
@@ -2484,8 +3029,12 @@ import { app } from "../../../scripts/app.js";
       lockTabBtn.setAttribute("aria-selected", tab === "lock" ? "true" : "false");
       lanTabBtn.classList.toggle("is-active", tab === "lan");
       lanTabBtn.setAttribute("aria-selected", tab === "lan" ? "true" : "false");
+      privateTabBtn.classList.toggle("is-active", tab === "private");
+      privateTabBtn.setAttribute("aria-selected", tab === "private" ? "true" : "false");
       if (tab === "lan") {
         buildLanTab(bodyEl);
+      } else if (tab === "private") {
+        buildPrivateTab(bodyEl);
       } else {
         buildLockTab(bodyEl, { notice: opts.notice || "" });
       }
@@ -2493,6 +3042,7 @@ import { app } from "../../../scripts/app.js";
 
     lockTabBtn.addEventListener("click", () => switchTab("lock"));
     lanTabBtn.addEventListener("click", () => switchTab("lan"));
+    privateTabBtn.addEventListener("click", () => switchTab("private"));
 
     const closeBtn = el("button", {
       type: "button",
@@ -2510,7 +3060,7 @@ import { app } from "../../../scripts/app.js";
       closeBtn
     );
 
-    const tabs = el("div", { className: "cvl-tabs", role: "tablist" }, lockTabBtn, lanTabBtn);
+    const tabs = el("div", { className: "cvl-tabs", role: "tablist" }, lockTabBtn, lanTabBtn, privateTabBtn);
     const modalBox = el("div", { className: "cvl-modal-box", role: "dialog", "aria-modal": "true" }, header, tabs, bodyEl);
     backdrop.appendChild(modalBox);
     document.body.appendChild(backdrop);
@@ -2537,6 +3087,21 @@ import { app } from "../../../scripts/app.js";
       } else {
         lockBtnEl.textContent = "\uD83D\uDD12 Setup Lock";
         lockBtnEl.title = "Set up ComfyUI-Lock password";
+      }
+    }
+    if (privateBtnEl) {
+      const isPriv = Boolean(statusState.is_private);
+      privateBtnEl.classList.toggle("cvl-btn-private-active", isPriv);
+      privateBtnEl.setAttribute("aria-pressed", isPriv ? "true" : "false");
+      clearChildren(privateBtnEl);
+      privateBtnEl.appendChild(createEyeIcon(isPriv));
+      if (isPriv) {
+        privateBtnEl.appendChild(el("span", { className: "cvl-private-dot", "aria-hidden": "true" }));
+        privateBtnEl.appendChild(el("span", { text: "Private ON" }));
+        privateBtnEl.title = "Private Mode active \u2014 click to exit (Ctrl+Shift+P)";
+      } else {
+        privateBtnEl.appendChild(el("span", { text: "Private" }));
+        privateBtnEl.title = "Toggle Private Mode (Ctrl+Shift+P)";
       }
     }
     if (settingsDotEl && settingsBtnEl) {
@@ -2580,6 +3145,7 @@ import { app } from "../../../scripts/app.js";
     if (existing && !existing.classList.contains("cvl-floating-pill")) {
       topbarGroupEl = existing;
       lockBtnEl = existing.querySelector("#cvlTopbarLockBtn") || existing.querySelector(".cvl-btn");
+      privateBtnEl = existing.querySelector("#cvlTopbarPrivateBtn");
       settingsBtnEl = existing.querySelector("#cvlTopbarSettingsBtn");
       settingsDotEl = existing.querySelector(".cvl-status-dot");
       updateTopbarUI();
@@ -2600,6 +3166,21 @@ import { app } from "../../../scripts/app.js";
         onClick: () => triggerLock(),
       });
 
+      privateBtnEl = el(
+        "button",
+        {
+          type: "button",
+          id: "cvlTopbarPrivateBtn",
+          className: "cvl-btn",
+          "aria-label": "Toggle Private Mode",
+          "aria-pressed": "false",
+          title: "Toggle Private Mode (Ctrl+Shift+P)",
+          onClick: () => togglePrivateMode(),
+        },
+        createEyeIcon(false),
+        el("span", { text: "Private" })
+      );
+
       settingsDotEl = el("span", { className: "cvl-status-dot", "aria-hidden": "true" });
       settingsBtnEl = el(
         "button",
@@ -2615,7 +3196,7 @@ import { app } from "../../../scripts/app.js";
         settingsDotEl
       );
 
-      topbarGroupEl = el("div", { id: TOPBAR_ID, className: "cvl-topbar-group" }, lockBtnEl, settingsBtnEl);
+      topbarGroupEl = el("div", { id: TOPBAR_ID, className: "cvl-topbar-group" }, lockBtnEl, privateBtnEl, settingsBtnEl);
     }
 
     updateTopbarUI();
@@ -2727,13 +3308,16 @@ import { app } from "../../../scripts/app.js";
   }
 
   // ---------------------------------------------------------------------------
-  // Hotkey (Ctrl+Shift+L) & Extension Registration
+  // Hotkeys (Ctrl+Shift+L, Ctrl+Shift+P) & Extension Registration
   // ---------------------------------------------------------------------------
   window.addEventListener("keydown", (e) => {
     if (isVeilActive) return;
     if (e.ctrlKey && e.shiftKey && (e.key === "L" || e.key === "l")) {
       e.preventDefault();
       triggerLock();
+    } else if (e.ctrlKey && e.shiftKey && (e.key === "P" || e.key === "p")) {
+      e.preventDefault();
+      togglePrivateMode();
     }
   });
 
@@ -2748,6 +3332,12 @@ import { app } from "../../../scripts/app.js";
         function: () => triggerLock(),
       },
       {
+        id: "Comfy.Lock.TogglePrivateMode",
+        label: "Toggle ComfyUI Private Mode",
+        icon: "pi pi-eye-slash",
+        function: () => togglePrivateMode(),
+      },
+      {
         id: "Comfy.Lock.OpenSettings",
         label: "\uD83D\uDEE1\uFE0F ComfyUI-Lock Settings",
         icon: "pi pi-shield",
@@ -2759,11 +3349,23 @@ import { app } from "../../../scripts/app.js";
         icon: "pi pi-globe",
         function: () => openSettingsModal({ tab: "lan" }),
       },
+      {
+        id: "Comfy.Lock.OpenPrivateSettings",
+        label: "ComfyUI-Lock Private Mode Settings",
+        icon: "pi pi-eye-slash",
+        function: () => openSettingsModal({ tab: "private" }),
+      },
     ],
     menuCommands: [
       {
         path: ["Extensions", "ComfyUI-Lock"],
-        commands: ["Comfy.Lock.LockNow", "Comfy.Lock.OpenSettings", "Comfy.Lock.OpenLanPolicy"],
+        commands: [
+          "Comfy.Lock.LockNow",
+          "Comfy.Lock.TogglePrivateMode",
+          "Comfy.Lock.OpenSettings",
+          "Comfy.Lock.OpenLanPolicy",
+          "Comfy.Lock.OpenPrivateSettings",
+        ],
       },
     ],
     init() {
