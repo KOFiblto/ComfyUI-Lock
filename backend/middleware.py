@@ -106,18 +106,20 @@ def _is_html_navigation(request: web.Request, norm_path: str) -> bool:
 
 
 def get_queue_counts(prompt_server: Optional[Any]) -> Tuple[int, int]:
-    """Return (queue_running, queue_pending) safely from ComfyUI's prompt_queue."""
+    """Return (queue_running, queue_pending) safely from ComfyUI's prompt_queue without deepcopy."""
     if prompt_server is None:
         return 0, 0
     pq = getattr(prompt_server, "prompt_queue", None)
     if pq is None:
         return 0, 0
 
-    if hasattr(pq, "get_current_queue"):
+    if hasattr(pq, "currently_running") and hasattr(pq, "queue"):
         try:
-            current = pq.get_current_queue()
-            if isinstance(current, (tuple, list)) and len(current) >= 2:
-                return len(current[0]), len(current[1])
+            mutex = getattr(pq, "mutex", None)
+            if mutex is not None:
+                with mutex:
+                    return len(pq.currently_running), len(pq.queue)
+            return len(pq.currently_running), len(pq.queue)
         except Exception:
             pass
 
@@ -125,6 +127,14 @@ def get_queue_counts(prompt_server: Optional[Any]) -> Tuple[int, int]:
         try:
             remaining = max(0, int(pq.get_tasks_remaining()))
             return (1, remaining - 1) if remaining > 0 else (0, 0)
+        except Exception:
+            pass
+
+    if hasattr(pq, "get_current_queue"):
+        try:
+            current = pq.get_current_queue()
+            if isinstance(current, (tuple, list)) and len(current) >= 2:
+                return len(current[0]), len(current[1])
         except Exception:
             pass
 
@@ -145,9 +155,6 @@ def create_vaultlock_middleware(state: VaultLockState, prompt_server: Optional[A
         is_local = is_loopback_ip(client_ip)
         is_authenticated = state.is_request_authenticated(request)
         is_ws = _is_websocket_request(request, norm_path)
-
-        q_running, q_pending = get_queue_counts(prompt_server)
-        q_rem = q_running + q_pending
 
         # 3. Remote / LAN Access Policy (runs BEFORE ComfyUI routes AND Lock checks)
         policy_decision, policy_reason = state.evaluate_remote_access(client_ip, is_authenticated)
@@ -176,6 +183,8 @@ def create_vaultlock_middleware(state: VaultLockState, prompt_server: Optional[A
             if norm_path in LOCK_SCREEN_PATHS:
                 if state.is_locked:
                     state.confirm_pending_lock()
+                q_running, q_pending = get_queue_counts(prompt_server)
+                q_rem = q_running + q_pending
                 html = render_lock_page_html(
                     state.csrf_token,
                     queue_remaining=q_rem,
@@ -215,6 +224,8 @@ def create_vaultlock_middleware(state: VaultLockState, prompt_server: Optional[A
                     raise web.HTTPFound(location="/", headers=NO_STORE_HEADERS)
                 # The lock screen actually loaded, so the lock is no longer pending.
                 state.confirm_pending_lock()
+                q_running, q_pending = get_queue_counts(prompt_server)
+                q_rem = q_running + q_pending
                 html = render_lock_page_html(
                     state.csrf_token,
                     queue_remaining=q_rem,
@@ -249,6 +260,8 @@ def create_vaultlock_middleware(state: VaultLockState, prompt_server: Optional[A
         # Browser document navigation gets the standalone lock screen HTML
         if _is_html_navigation(request, norm_path):
             state.confirm_pending_lock()
+            q_running, q_pending = get_queue_counts(prompt_server)
+            q_rem = q_running + q_pending
             html = render_lock_page_html(
                 state.csrf_token,
                 queue_remaining=q_rem,
