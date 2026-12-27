@@ -66,9 +66,20 @@ function isExemptElement(node) {
   return false;
 }
 
+function hasMatchingCacheBust(urlStr, token) {
+  if (!urlStr || !token) return false;
+  const withoutHash = urlStr.split("#", 1)[0];
+  const qIdx = withoutHash.indexOf("?");
+  if (qIdx < 0) return false;
+  const encoded = encodeURIComponent(token);
+  const query = withoutHash.slice(qIdx + 1);
+  return query.split("&").some((p) => p === `_cvl_r=${encoded}`);
+}
+
 function addCacheBustParam(urlStr, token) {
   if (!urlStr || typeof urlStr !== "string") return null;
   if (!MASKED_IMG_PATH_RE.test(urlStr)) return null;
+  if (hasMatchingCacheBust(urlStr, token)) return null;
 
   const hashIdx = urlStr.indexOf("#");
   const hash = hashIdx >= 0 ? urlStr.slice(hashIdx) : "";
@@ -336,6 +347,10 @@ export function createPrivateModeController({ app } = {}) {
   let settings = normalizePrivateSettings(DEFAULT_PRIVATE_SETTINGS);
   let originalDocTitle = null;
   let titleObserver = null;
+  let postExitObserver = null;
+  let exitEpoch = 0;
+  let exitBustToken = "";
+  const bootNonce = Math.random().toString(36).slice(2, 7);
   const savedTitles = new WeakMap();
   const scrubbedElements = new Set();
 
@@ -520,21 +535,71 @@ export function createPrivateModeController({ app } = {}) {
     } catch (_) {}
   }
 
-  function cacheBustMaskedImages() {
+  function cacheBustSingleImage(img, token) {
+    if (!img || !token || img.tagName !== "IMG") return;
+    if (isExemptElement(img)) return;
+    const current = (typeof img.getAttribute === "function" ? img.getAttribute("src") : "") || img.src || "";
+    const next = addCacheBustParam(current, token);
+    if (next) {
+      try {
+        if (typeof img.setAttribute === "function") {
+          img.setAttribute("src", next);
+        }
+        img.src = next;
+      } catch (_) {}
+    }
+  }
+
+  function cacheBustMaskedImages(explicitToken) {
+    const token = explicitToken || exitBustToken || `${++exitEpoch}_${bootNonce}`;
     if (typeof document.querySelectorAll !== "function") return;
-    const token = String(Date.now());
     const imgs = document.querySelectorAll("img");
     for (const img of imgs) {
-      if (isExemptElement(img)) continue;
-      const current = img.getAttribute("src") || img.src || "";
-      const next = addCacheBustParam(current, token);
-      if (next) {
-        try {
-          img.setAttribute("src", next);
-          img.src = next;
-        } catch (_) {}
+      cacheBustSingleImage(img, token);
+    }
+  }
+
+  function cacheBustSubtree(node, token) {
+    if (!node || !token || node.nodeType === 3) return;
+    if (node.tagName === "IMG") {
+      cacheBustSingleImage(node, token);
+    }
+    if (typeof node.querySelectorAll === "function") {
+      const imgs = node.querySelectorAll("img");
+      for (const img of imgs) {
+        cacheBustSingleImage(img, token);
       }
     }
+  }
+
+  function stopPostExitObserver() {
+    if (postExitObserver) {
+      postExitObserver.disconnect();
+      postExitObserver = null;
+    }
+  }
+
+  function startPostExitObserver() {
+    stopPostExitObserver();
+    if (active || !exitBustToken || typeof MutationObserver === "undefined" || !document.body) return;
+    postExitObserver = new MutationObserver((mutations) => {
+      if (active || !exitBustToken) return;
+      for (const m of mutations) {
+        if (m.type === "attributes" && m.attributeName === "src") {
+          cacheBustSingleImage(m.target, exitBustToken);
+        } else if (m.type === "childList" && m.addedNodes) {
+          for (const added of m.addedNodes) {
+            cacheBustSubtree(added, exitBustToken);
+          }
+        }
+      }
+    });
+    postExitObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["src"],
+    });
   }
 
   function applyState(nextActive, nextSettings) {
@@ -550,6 +615,7 @@ export function createPrivateModeController({ app } = {}) {
     applyRootClasses();
 
     if (active) {
+      stopPostExitObserver();
       if (!wasActive) {
         if (originalDocTitle === null && typeof document.title === "string") {
           originalDocTitle = document.title;
@@ -567,8 +633,11 @@ export function createPrivateModeController({ app } = {}) {
         document.title = originalDocTitle;
         originalDocTitle = null;
       }
+      exitEpoch += 1;
+      exitBustToken = `${exitEpoch}_${bootNonce}`;
       refreshCanvas();
-      cacheBustMaskedImages();
+      cacheBustMaskedImages(exitBustToken);
+      startPostExitObserver();
     }
   }
 
@@ -581,8 +650,10 @@ export function createPrivateModeController({ app } = {}) {
   }
 
   function destroy() {
+    stopPostExitObserver();
     if (active) {
       applyState(false, settings);
+      stopPostExitObserver();
     } else {
       restoreAllTitles();
     }

@@ -147,7 +147,18 @@ class MockMutationObserver {
   }
   _emit(record) {
     for (const entry of this.targets) {
-      if (entry.target !== record.target) continue;
+      let targetMatch = entry.target === record.target;
+      if (!targetMatch && entry.opts.subtree && record.target) {
+        let cur = record.target.parentNode;
+        while (cur) {
+          if (cur === entry.target) {
+            targetMatch = true;
+            break;
+          }
+          cur = cur.parentNode;
+        }
+      }
+      if (!targetMatch) continue;
       if (record.type === "childList" && entry.opts.childList) {
         this.callback([record]);
         return;
@@ -1157,7 +1168,29 @@ async function runTests() {
       assert.ok(saturnImg.src.includes("_cvl_r="), "/saturnnodes/ image must be soft cache-busted on exit");
       assert.equal(unrelatedImg.src, "/static/icon.png", "Unrelated image must remain untouched");
 
-      // BroadcastChannel PRIVATE_CHANGED sync
+      // Post-exit persistent cache-bust: reopening Media Assets pane mounts fresh <img>
+      // tags with original un-busted URLs; observer must stamp the same stable _cvl_r token
+      // so Chrome MemoryCache never serves the dark 1x1 Private Mode placeholder PNG!
+      const exitTokenMatch = viewImg.src.match(/_cvl_r=([^&]+)/);
+      assert.ok(exitTokenMatch, "Exit cache-bust token must be present");
+      const stableToken = exitTokenMatch[1];
+
+      const reopenedAssetImg = h.document.createElement("img");
+      reopenedAssetImg.setAttribute("src", "/api/assets/abc-123/content?disposition=inline");
+      reopenedAssetImg.src = "/api/assets/abc-123/content?disposition=inline";
+      h.vueApp.appendChild(reopenedAssetImg);
+      assert.ok(
+        reopenedAssetImg.src.includes(`_cvl_r=${stableToken}`),
+        "Newly mounted asset image after exit must receive the stable _cvl_r token"
+      );
+
+      const reopenedUnrelated = h.document.createElement("img");
+      reopenedUnrelated.setAttribute("src", "/static/other.png");
+      reopenedUnrelated.src = "/static/other.png";
+      h.vueApp.appendChild(reopenedUnrelated);
+      assert.equal(reopenedUnrelated.src, "/static/other.png", "Non-masked reopened image must stay untouched");
+
+      // BroadcastChannel PRIVATE_CHANGED sync (also stops post-exit observer cleanly)
       backend.is_private = true;
       backend.private_mode = true;
       backend.private_settings = { ...backend.private_settings, mask_style: "blur" };
