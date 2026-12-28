@@ -730,7 +730,7 @@ import { createPrivateModeController } from "./private_mode.js";
         background: var(--cvl-secondary);
         border: 1px solid var(--cvl-border);
         color: var(--cvl-fg);
-        padding: 4px 10px;
+        padding: 0 10px;
         border-radius: 6px;
         font-size: 12.5px;
         font-weight: 500;
@@ -745,6 +745,25 @@ import { createPrivateModeController } from "./private_mode.js";
         position: relative;
         white-space: nowrap;
         transition: filter 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+      }
+      .cvl-btn svg {
+        display: block;
+        flex-shrink: 0;
+      }
+      .cvl-btn-glyph {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        line-height: 1;
+        font-size: 13px;
+        flex-shrink: 0;
+        transform: translateY(-0.5px);
+      }
+      .cvl-btn-label {
+        display: inline-flex;
+        align-items: center;
+        line-height: 1;
+        transform: translateY(-0.5px);
       }
       .cvl-btn:hover {
         border-color: var(--cvl-ring);
@@ -3081,11 +3100,13 @@ import { createPrivateModeController } from "./private_mode.js";
   // ---------------------------------------------------------------------------
   function updateTopbarUI() {
     if (lockBtnEl) {
+      clearChildren(lockBtnEl);
+      lockBtnEl.appendChild(el("span", { className: "cvl-btn-glyph", "aria-hidden": "true", text: "\uD83D\uDD12" }));
       if (statusState.configured) {
-        lockBtnEl.textContent = "\uD83D\uDD12 Lock";
+        lockBtnEl.appendChild(el("span", { className: "cvl-btn-label", text: "Lock" }));
         lockBtnEl.title = "Lock ComfyUI Screen (Ctrl+Shift+L)";
       } else {
-        lockBtnEl.textContent = "\uD83D\uDD12 Setup Lock";
+        lockBtnEl.appendChild(el("span", { className: "cvl-btn-label", text: "Setup Lock" }));
         lockBtnEl.title = "Set up ComfyUI-Lock password";
       }
     }
@@ -3097,10 +3118,10 @@ import { createPrivateModeController } from "./private_mode.js";
       privateBtnEl.appendChild(createEyeIcon(isPriv));
       if (isPriv) {
         privateBtnEl.appendChild(el("span", { className: "cvl-private-dot", "aria-hidden": "true" }));
-        privateBtnEl.appendChild(el("span", { text: "Private ON" }));
+        privateBtnEl.appendChild(el("span", { className: "cvl-btn-label", text: "Private ON" }));
         privateBtnEl.title = "Private Mode active \u2014 click to exit (Ctrl+Shift+P)";
       } else {
-        privateBtnEl.appendChild(el("span", { text: "Private" }));
+        privateBtnEl.appendChild(el("span", { className: "cvl-btn-label", text: "Private" }));
         privateBtnEl.title = "Toggle Private Mode (Ctrl+Shift+P)";
       }
     }
@@ -3158,13 +3179,17 @@ import { createPrivateModeController } from "./private_mode.js";
     }
 
     if (!topbarGroupEl) {
-      lockBtnEl = el("button", {
-        type: "button",
-        id: "cvlTopbarLockBtn",
-        className: "cvl-btn",
-        text: "\uD83D\uDD12 Lock",
-        onClick: () => triggerLock(),
-      });
+      lockBtnEl = el(
+        "button",
+        {
+          type: "button",
+          id: "cvlTopbarLockBtn",
+          className: "cvl-btn",
+          onClick: () => triggerLock(),
+        },
+        el("span", { className: "cvl-btn-glyph", "aria-hidden": "true", text: "\uD83D\uDD12" }),
+        el("span", { className: "cvl-btn-label", text: "Lock" })
+      );
 
       privateBtnEl = el(
         "button",
@@ -3178,7 +3203,7 @@ import { createPrivateModeController } from "./private_mode.js";
           onClick: () => togglePrivateMode(),
         },
         createEyeIcon(false),
-        el("span", { text: "Private" })
+        el("span", { className: "cvl-btn-label", text: "Private" })
       );
 
       settingsDotEl = el("span", { className: "cvl-status-dot", "aria-hidden": "true" });
