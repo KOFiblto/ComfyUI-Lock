@@ -590,6 +590,8 @@ class VaultLockState:
         self._last_fs_check = 0.0
         self._last_activity = time.time()
         self._pending_lock_until = 0.0
+        self._has_password_cached: bool = False
+        self._vault_stat_key: Optional[Tuple[int, int]] = None
 
         self.is_locked = False
         self.is_private = False
@@ -603,17 +605,34 @@ class VaultLockState:
         self._load_vault_and_state()
         self._write_recovery_helper()
 
+    def _refresh_has_password_locked(self) -> bool:
+        """Check vault file with (mtime_ns, size) caching to avoid repeated disk reads."""
+        try:
+            st = os.stat(self.vault_path)
+        except OSError:
+            self._vault_stat_key = None
+            self._has_password_cached = False
+            return False
+
+        stat_key = (st.st_mtime_ns, st.st_size)
+        if stat_key == self._vault_stat_key:
+            return self._has_password_cached
+
+        try:
+            with open(self.vault_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            has_pw = bool(isinstance(data, dict) and data.get("hash") and data.get("salt"))
+        except Exception:
+            has_pw = False
+
+        self._vault_stat_key = stat_key
+        self._has_password_cached = has_pw
+        return has_pw
+
     def has_password(self) -> bool:
         """Check if a password has been set and vault file exists."""
         with self._lock:
-            if not os.path.isfile(self.vault_path):
-                return False
-            try:
-                with open(self.vault_path, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                return bool(isinstance(data, dict) and data.get("hash") and data.get("salt"))
-            except Exception:
-                return False
+            return self._refresh_has_password_locked()
 
     def is_request_authenticated(self, request: Any) -> bool:
         """
@@ -637,16 +656,19 @@ class VaultLockState:
     def check_inactivity_timeout(self) -> bool:
         """Auto-lock if auto_lock_minutes > 0 and user has been idle."""
         with self._lock:
-            if self.is_locked or not self.has_password():
+            if self.is_locked:
                 return False
             minutes = int(self.settings.get("auto_lock_minutes", 0))
-            if minutes > 0:
-                idle_seconds = time.time() - self._last_activity
-                if idle_seconds >= minutes * 60:
-                    logger.info("[ComfyUI-Lock] Auto-locking due to %d minutes inactivity.", minutes)
-                    self.lock_now()
-                    return True
-            return False
+            if minutes <= 0:
+                return False
+            idle_seconds = time.time() - self._last_activity
+            if idle_seconds < minutes * 60:
+                return False
+            if not self._refresh_has_password_locked():
+                return False
+            logger.info("[ComfyUI-Lock] Auto-locking due to %d minutes inactivity.", minutes)
+            self.lock_now()
+            return True
 
     def lock_now(self, pending: bool = False) -> Dict[str, Any]:
         """
@@ -753,6 +775,7 @@ class VaultLockState:
                 if self.has_password():
                     raise PermissionError("Password already set. Use change_password instead.")
                 _atomic_write_json(self.vault_path, {"salt": salt_hex, "hash": hash_hex})
+                self._refresh_has_password_locked()
                 self.is_locked = False
                 self._last_activity = time.time()
                 self._save_state()
@@ -787,6 +810,7 @@ class VaultLockState:
             new_salt_hex, new_hash_hex = await asyncio.to_thread(hash_password, new_password)
             with self._lock:
                 _atomic_write_json(self.vault_path, {"salt": new_salt_hex, "hash": new_hash_hex})
+                self._refresh_has_password_locked()
                 self.failed_attempts = 0
                 self.lockout_until = 0.0
                 self.auth_epoch += 1
@@ -997,9 +1021,11 @@ class VaultLockState:
         """Evaluate Remote / LAN Access Policy using compiled network lists."""
         with self._lock:
             policy = self.network_policy
+            if policy.get("mode", "allow_all") == "allow_all":
+                return "allow", "allow_all"
             wl = self._compiled_whitelist
             bl = self._compiled_blacklist
-            has_pw = self.has_password()
+            has_pw = self._has_password_cached
             return evaluate_network_policy(
                 client_ip,
                 policy,
@@ -1104,6 +1130,8 @@ class VaultLockState:
                         os.remove(self.vault_path)
                     except OSError:
                         pass
+                self._vault_stat_key = None
+                self._has_password_cached = False
                 self.is_locked = False
                 self.is_private = False
                 self._pending_lock_until = 0.0
@@ -1146,7 +1174,8 @@ class VaultLockState:
                 self._pending_lock_until = 0.0
                 self._save_state()
 
-            if not os.path.isfile(self.vault_path) and self.is_locked:
+            self._refresh_has_password_locked()
+            if self._vault_stat_key is None and self.is_locked:
                 logger.info("[ComfyUI-Lock] lock_vault.json removed. Unlocking server.")
                 self.is_locked = False
                 self._pending_lock_until = 0.0

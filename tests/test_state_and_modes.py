@@ -160,6 +160,20 @@ class TestStateAndRestartModes(unittest.IsolatedAsyncioTestCase):
         leftovers = [f for f in os.listdir(self.test_dir) if f.endswith(".tmp")]
         self.assertEqual(leftovers, [])
 
+    async def test_hot_path_avoids_repeated_vault_disk_reads(self):
+        state = VaultLockState(user_dir=self.test_dir)
+        await state.set_initial_password("CacheHotPath1!")
+        # Warm cache
+        self.assertTrue(state.has_password())
+
+        with mock.patch("builtins.open", side_effect=AssertionError("unexpected disk read")) as mock_open:
+            # Hot-path middleware checks must do zero open() calls when vault hasn't changed
+            for _ in range(10):
+                self.assertTrue(state.has_password())
+                self.assertFalse(state.check_inactivity_timeout())
+                self.assertEqual(state.evaluate_remote_access("127.0.0.1", False), ("allow", "allow_all"))
+            mock_open.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
