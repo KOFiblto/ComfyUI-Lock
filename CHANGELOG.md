@@ -5,7 +5,7 @@ All notable changes to `ComfyUI-Lock` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] - 2026-12-27
+## [1.1.0] - 2027-01-02
 
 ### Added
 - **4-Tier Private Mode (shared ComfyUI-Lock password)**:
@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Backend media, metadata & WebSocket gate**: Serves a pre-baked 1x1 dark placeholder PNG for `/view`, `/api/view`, `/api/assets/*/content`, `/saturnnodes/folder_lora_loader/get_preview`, and `/saturnnodes/character_presets/get_preview`; redacts `/view_metadata/*`, `/api/view_metadata/*`, and `/saturnnodes/get_image_prompt`; and idempotently drops binary `PREVIEW_IMAGE` (1) and `PREVIEW_IMAGE_WITH_METADATA` (4) WebSocket frames while keeping JSON progress events intact. Full Screen Lock continues to take precedence.
   - **Frontend controller (`web/js/private_mode.js`)**: Pure CSS masking (`opaque` / `blur`) for media, prompts, dropdown overlays, workflow tabs, filenames, toasts, and Nodes 2.0 headers; non-mutating Classic LiteGraph `try/finally` canvas hooks for previews, string/combo widgets, and node titles; `WeakMap` native `title` tooltip scrubber with `MutationObserver`; `document.title` masking; and zero-reload exit with soft cache-busting (`_cvl_r=<ts>`).
   - **UI & sync**: Added topbar `Private` toggle button, `Ctrl+Shift+P` shortcut, `#cvl-private-exit-modal` with progressive rate-limit countdown, 3rd `Private Mode` tab in `#cvl-settings-modal`, `BroadcastChannel` `PRIVATE_CHANGED` sync, and `--private-off` / Private Mode status in `unlock_cli.py`.
+
+### Fixed
+- **Post-Exit Assets Pane Placeholder Boxes**: Persisted the post-exit cache-bust token across panel close/reopen so reopened Media Assets thumbnails never show stale placeholder boxes.
+- **Topbar Button Alignment**: Vertically centered the `Lock` and `Private` topbar button glyphs and labels cleanly.
+- **Middleware & Queue Fast-Paths**: Cached vault `has_password`, fast-pathed unlocked middleware checks, and avoided `deepcopy` in `get_queue_counts()`.
 
 ### Changed
 - Renamed `backend/crypto.py` to `backend/auth_utils.py` (and `tests/test_crypto.py` to `tests/test_auth_utils.py`) and replaced UDP socket routing probe in `_detect_local_lan_ips()` with pure `socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)` enumeration (keeping RFC1918 sorting and loopback/link-local filtering) to eliminate all 4 static scanner hits.
